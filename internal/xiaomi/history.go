@@ -37,7 +37,7 @@ func apiXiaomiHistory(w http.ResponseWriter, r *http.Request) {
 	if stream == nil || base != src {
 		result["state"], result["reason"] = "not_found", "Unknown physical camera"
 		w.WriteHeader(http.StatusNotFound)
-	} else if len(q) != 2 || len(q["src"]) != 1 || len(q["operation"]) != 1 || (operation != "capabilities" && operation != "timeline" && operation != "download") || (operation == "capabilities" && r.Method != "GET") || (operation != "capabilities" && r.Method != "POST") {
+	} else if len(q) != 2 || len(q["src"]) != 1 || len(q["operation"]) != 1 || (operation != "capabilities" && operation != "timeline" && operation != "events" && operation != "download") || (operation == "capabilities" && r.Method != "GET") || (operation != "capabilities" && r.Method != "POST") {
 		result["state"], result["reason"] = "not_found", "Unknown History operation or method"
 		w.WriteHeader(http.StatusNotFound)
 	} else {

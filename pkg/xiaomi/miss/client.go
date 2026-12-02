@@ -195,6 +195,8 @@ type Client struct {
 	history            *HistoryTransfer
 	historyClips       []HistoryClip
 	historyCatalogueAt time.Time
+	historyEventItems  []HistoryEvent
+	historyEventsAt    time.Time
 	Conn
 	key   []byte
 	model string

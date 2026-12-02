@@ -113,6 +113,7 @@ func historyFailure(w http.ResponseWriter, src string, err error) {
 	case errors.Is(err, context.Canceled):
 		state, retry = "cancelled", false
 	}
+	log.Warn().Err(err).Str("camera", src).Str("state", state).Msg("[history] failure")
 	historyJSON(w, src, state, map[string]any{"retryable": retry, "reason": "Camera History operation did not complete; live ownership is retained"})
 }
 func historyBody(r *http.Request, dst any) error {
@@ -128,22 +129,29 @@ func historyBody(r *http.Request, dst any) error {
 	return nil
 }
 
+func parseHistoryWindow(r *http.Request) (time.Time, time.Time, bool) {
+	var body struct {
+		From string `json:"from_utc"`
+		To   string `json:"to_utc"`
+	}
+	if historyBody(r, &body) != nil {
+		return time.Time{}, time.Time{}, false
+	}
+	from, e1 := time.Parse(time.RFC3339Nano, body.From)
+	to, e2 := time.Parse(time.RFC3339Nano, body.To)
+	if e1 != nil || e2 != nil || !from.Before(to) || to.Sub(from) > 48*time.Hour {
+		return time.Time{}, time.Time{}, false
+	}
+	return from, to, true
+}
+
 func serveSharedHistory(w http.ResponseWriter, r *http.Request, src, operation string, stream *streams.Stream, identity historyIdentity) {
 	ctx, cancel := context.WithTimeout(r.Context(), 55*time.Second)
 	defer cancel()
 	switch operation {
 	case "timeline":
-		var body struct {
-			From string `json:"from_utc"`
-			To   string `json:"to_utc"`
-		}
-		if historyBody(r, &body) != nil {
-			historyJSON(w, src, "invalid_request", nil)
-			return
-		}
-		from, e1 := time.Parse(time.RFC3339Nano, body.From)
-		to, e2 := time.Parse(time.RFC3339Nano, body.To)
-		if e1 != nil || e2 != nil || !from.Before(to) || to.Sub(from) > 48*time.Hour {
+		from, to, ok := parseHistoryWindow(r)
+		if !ok {
 			historyJSON(w, src, "invalid_request", nil)
 			return
 		}
@@ -164,12 +172,52 @@ func serveSharedHistory(w http.ResponseWriter, r *http.Request, src, operation s
 				selected = append(selected, clip)
 			}
 		}
+		spans := make([]miss.HistoryEventSpan, 0)
+		if miss.HistoryEventsSupported(identity.model, identity.firmware) {
+			events, evErr := producer.HistoryEvents(ctx, identity.firmware)
+			if evErr != nil {
+				log.Warn().Err(evErr).Str("camera", src).Msg("[history] events fetch skipped")
+			} else {
+				inWindow := make([]miss.HistoryEvent, 0, len(events))
+				for _, ev := range events {
+					if !ev.Time.Before(from) && !ev.Time.After(to) {
+						inWindow = append(inWindow, ev)
+					}
+				}
+				spans = miss.BuildEventSpans(inWindow, 6*time.Second, 6*time.Second)
+			}
+		}
 		state := "ready"
 		if len(selected) == 0 {
 			state = "empty"
 		}
-		historyJSON(w, src, state, map[string]any{"clips": selected})
-		log.Info().Str("camera", src).Int("clips", len(selected)).Msg("[history] catalogue complete")
+		historyJSON(w, src, state, map[string]any{"clips": selected, "events": spans})
+		log.Info().Str("camera", src).Int("clips", len(selected)).Int("events", len(spans)).Msg("[history] catalogue complete")
+	case "events":
+		from, to, ok := parseHistoryWindow(r)
+		if !ok {
+			historyJSON(w, src, "invalid_request", nil)
+			return
+		}
+		producer, release, err := pinHistoryProducer(stream)
+		if err != nil {
+			historyFailure(w, src, err)
+			return
+		}
+		defer release()
+		events, err := producer.HistoryEvents(ctx, identity.firmware)
+		if err != nil {
+			historyFailure(w, src, err)
+			return
+		}
+		selected := make([]miss.HistoryEvent, 0)
+		for _, ev := range events {
+			if !ev.Time.Before(from) && !ev.Time.After(to) {
+				selected = append(selected, ev)
+			}
+		}
+		historyJSON(w, src, "ready", map[string]any{"events": selected})
+		log.Info().Str("camera", src).Int("events", len(selected)).Msg("[history] events complete")
 	case "download":
 		var body struct {
 			ClipID string `json:"clip_id"`
@@ -251,7 +299,7 @@ func prepareHistoryMP4(ctx context.Context, raw []byte, clip miss.HistoryClip) (
 	}
 	duration, e := strconv.ParseFloat(info.Format.Duration, 64)
 	if e != nil || duration <= 0 || duration > clip.End.Sub(clip.Start).Seconds()+2 || duration < clip.End.Sub(clip.Start).Seconds()-2 {
-		return "", cleanup, fmt.Errorf("History catalogue and media duration disagree")
+		return "", cleanup, fmt.Errorf("History catalogue and media duration disagree: got=%.2fs want=%.2fs clip=%s (err=%v)", duration, clip.End.Sub(clip.Start).Seconds(), clip.ID, e)
 	}
 	args := []string{"-v", "error", "-nostdin", "-i", input, "-map", "0:v:0", "-map", "0:a:0?", "-c:v", "copy"}
 	if info.Streams[0].Codec == "hevc" {

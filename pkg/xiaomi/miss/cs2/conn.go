@@ -2301,12 +2301,10 @@ func (c *Conn) OpenRDT(ctx context.Context, ch byte) (*RDTChannel, error) {
 	default:
 	}
 	rctx, cancel := context.WithCancel(ctx)
-	// One recovered hole may drain the entire 250-datagram reorder window
-	// while holding the channel lock. The reader cannot drain its completed
-	// frames until that lock is released. Sixteen slots overflowed on real
-	// 2-KiB SDK file chunks; 256 admits a full normal reorder burst while the
-	// existing 16-MiB aggregate byte bound still limits slow consumers.
-	r := &RDTChannel{conn: c, channel: newDataChannel(250, 256), ctx: rctx, cancel: cancel, writeGate: make(chan struct{}, 1)}
+	// 250-datagram reorder holes on fast LAN peers with ~1 KiB SDK chunks can
+	// burst more than 256 frames before the reader re-acquires the channel lock;
+	// 512 absorbs that burst while maxQueuedBytes (16 MiB) still bounds memory.
+	r := &RDTChannel{conn: c, channel: newDataChannel(250, 512), ctx: rctx, cancel: cancel, writeGate: make(chan struct{}, 1)}
 	c.channelsMu.Lock()
 	c.channels[1] = r.channel
 	c.channelsMu.Unlock()

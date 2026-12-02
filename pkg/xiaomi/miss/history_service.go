@@ -21,6 +21,7 @@ type HistoryClip struct {
 	Start       time.Time `json:"start_utc"`
 	End         time.Time `json:"end_utc"`
 	PrecisionMs int       `json:"precision_ms"`
+	ClipType    int       `json:"clip_type,omitempty"`
 }
 
 func parseProfileCatalogue(body []byte) ([]HistoryClip, error) {
@@ -44,7 +45,7 @@ func parseProfileCatalogue(body []byte) ([]HistoryClip, error) {
 		}
 		seen[start] = true
 		clip := parsed[0]
-		clips = append(clips, HistoryClip{ID: "sd_" + strconv.FormatUint(uint64(start), 10), Start: clip.Start, End: clip.End, PrecisionMs: 1000})
+		clips = append(clips, HistoryClip{ID: "sd_" + strconv.FormatUint(uint64(start), 10), Start: clip.Start, End: clip.End, PrecisionMs: 1000, ClipType: int(clip.Type)})
 	}
 	return clips, nil
 }
@@ -106,6 +107,36 @@ func (p *Producer) HistoryCatalogue(ctx context.Context, firmware string) (out [
 	err = p.client.withHistory(ctx, firmware, "", func(t *HistoryTransfer) error {
 		var e error
 		out, e = p.client.historyCatalogue(ctx, t)
+		return e
+	})
+	return
+}
+
+func (c *Client) historyEvents(ctx context.Context, t *HistoryTransfer) ([]HistoryEvent, error) {
+	if time.Since(c.historyEventsAt) < 30*time.Second && c.historyEventItems != nil {
+		return c.historyEventItems, nil
+	}
+	events, err := t.requestEvents(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if events == nil {
+		events = []HistoryEvent{}
+	}
+	c.historyEventItems, c.historyEventsAt = events, time.Now()
+	return events, nil
+}
+
+func (p *Producer) HistoryEvents(ctx context.Context, firmware string) (out []HistoryEvent, err error) {
+	if p.client == nil || p.stopping.Load() {
+		return nil, ErrHistoryUnverified
+	}
+	if !HistoryEventsSupported(p.client.model, firmware) {
+		return nil, nil
+	}
+	err = p.client.withHistory(ctx, firmware, "", func(t *HistoryTransfer) error {
+		var e error
+		out, e = p.client.historyEvents(ctx, t)
 		return e
 	})
 	return
