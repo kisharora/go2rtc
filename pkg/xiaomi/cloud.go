@@ -36,11 +36,21 @@ type Cloud struct {
 }
 
 func NewCloud(sid string) *Cloud {
+	// A retired account client must not reuse a dead HTTP/2 connection from
+	// the process-global pool after a LAN failover.
+	transport := http.DefaultTransport
+	if base, ok := transport.(*http.Transport); ok {
+		transport = base.Clone()
+	}
 	return &Cloud{
-		client: &http.Client{Timeout: 15 * time.Second},
+		client: &http.Client{Timeout: 15 * time.Second, Transport: transport},
 		sid:    sid,
 	}
 }
+
+// Close releases idle connections owned by this account client. Requests
+// already in flight keep their original result; callers never replay controls.
+func (c *Cloud) Close() { c.client.CloseIdleConnections() }
 
 func (c *Cloud) Login(username, password string) error {
 	res, err := c.client.Get("https://account.xiaomi.com/pass/serviceLogin?_json=true&sid=" + c.sid)

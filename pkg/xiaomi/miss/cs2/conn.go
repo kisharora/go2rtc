@@ -3,7 +3,9 @@ package cs2
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -14,52 +16,105 @@ import (
 	"time"
 )
 
-func Dial(host, transport string) (*Conn, error) {
-	conn, err := handshake(host, transport)
-	if err != nil {
-		return nil, err
-	}
-
-	_, isTCP := conn.(*tcpConn)
-
-	c := &Conn{
-		Conn:  conn,
-		isTCP: isTCP,
-		channels: [4]*dataChannel{
-			newDataChannel(0, 10), nil, newDataChannel(250, 1000), nil,
-		},
-	}
-	go c.worker()
-	return c, nil
+// TransportOptions selects an explicit measured ACK profile. Zero values take
+// the measured defaults (5ms ACKs for WAN/relay, 12s gap budget). GapTimeout bounds how long live media waits for a missing UDP
+// sequence; expiry closes the session so reconnect starts at a frame boundary.
+type TransportOptions struct {
+	ACKInterval time.Duration
+	GapTimeout  time.Duration
+	// RelayOnly is an explicit per-camera diagnostic profile. Auto remains the default.
+	RelayOnly bool
+	// CloudSourceIP binds only cloud UDP media to a local IPv4 path.
+	// LAN discovery keeps its route; this never modifies system routes.
+	CloudSourceIP net.IP
 }
 
-// DialCloud establishes a cs2 connection via Mi-Cloud relay (UDP/32100)
-// using NAT hole-punching. Required for cameras that do not expose the
-// LAN port 32108 directly — typically the MJA1-secure-element generation
-// of Xiaomi cameras (e.g. xiaomi.camera.c302n, xiaomi.camera.cw701,
-// isa.camera.hlc7), which only stream via Mi-Cloud.
-//
-// p2pID is the device identifier from the Mi-Cloud vendor_params,
-// of the form "PREFIX-NUM-SUFFIX" (e.g. "ABCDEF-123456-GHIJK").
-// relayHost is the Mi-Cloud relay IP (one of the published Alibaba Cloud
-// pool addresses, e.g. 47.236.156.107, 47.88.30.183, 47.88.30.225).
-func DialCloud(p2pID, relayHost string) (*Conn, error) {
-	conn, err := cloudHandshake(p2pID, relayHost)
+func (o TransportOptions) normalized() (TransportOptions, error) {
+	if o.CloudSourceIP != nil {
+		if o.CloudSourceIP.To4() == nil || (!o.CloudSourceIP.IsGlobalUnicast() && !o.CloudSourceIP.IsLoopback()) {
+			return o, errors.New("cs2: cloud source must be a local unicast IPv4 address")
+		}
+		o.CloudSourceIP = bytes.Clone(o.CloudSourceIP.To4())
+	}
+	if o.ACKInterval == 0 {
+		// Xiaomi Home ACKs within ~10ms (p95); 5ms kept Tawa and Gate
+		// advancing in the 2026-10-19 A/B runs where 20ms stalled them.
+		o.ACKInterval = 5 * time.Millisecond
+	}
+	if o.ACKInterval != 5*time.Millisecond && o.ACKInterval != 10*time.Millisecond && o.ACKInterval != 20*time.Millisecond {
+		return o, errors.New("cs2: ACK interval must be 5, 10 or 20ms")
+	}
+	if o.GapTimeout == 0 {
+		// Match Xiaomi Home's 9.42s observed stall recovery and producer
+		// sourceRecoveryTimeout (12s) so recoverable holes survive without
+		// forcing a slow reconnect.
+		o.GapTimeout = 12 * time.Second
+	}
+	if o.GapTimeout < 100*time.Millisecond || o.GapTimeout > 15*time.Second {
+		return o, errors.New("cs2: live gap timeout must be between 100ms and 15s")
+	}
+	return o, nil
+}
+
+func newConn(conn net.Conn, options TransportOptions) *Conn {
+	_, isTCP := conn.(*tcpConn)
+	c := &Conn{Conn: conn, isTCP: isTCP, options: options, channels: [4]*dataChannel{
+		newDataChannel(32, 10), nil, newDataChannel(250, 1000), nil,
+	}}
+	c.initialize()
+	go c.worker()
+	return c
+}
+
+func Dial(host, transport string) (*Conn, error) {
+	return DialWithOptions(host, transport, TransportOptions{})
+}
+
+func DialWithOptions(host, transport string, options TransportOptions) (*Conn, error) {
+	options, err := options.normalized()
 	if err != nil {
 		return nil, err
 	}
+	return dialUntil(host, transport, options, time.Now().Add(5*time.Second))
+}
 
-	_, isTCP := conn.(*tcpConn)
-
-	c := &Conn{
-		Conn:  conn,
-		isTCP: isTCP,
-		channels: [4]*dataChannel{
-			newDataChannel(0, 10), nil, newDataChannel(250, 1000), nil,
-		},
+// DialUntil bounds LAN discovery. The caller applies the same absolute
+// deadline to authentication, so fallback does not wait for two budgets.
+func DialUntil(host, transport string, options TransportOptions, deadline time.Time) (*Conn, error) {
+	options, err := options.normalized()
+	if err != nil {
+		return nil, err
 	}
-	go c.worker()
-	return c, nil
+	return dialUntil(host, transport, options, deadline)
+}
+
+func dialUntil(host, transport string, options TransportOptions, deadline time.Time) (*Conn, error) {
+	if !deadline.After(time.Now()) {
+		return nil, context.DeadlineExceeded
+	}
+	conn, err := handshakeUntil(host, transport, deadline)
+	if err != nil {
+		return nil, err
+	}
+	return newConn(conn, options), nil
+}
+
+// DialCloud establishes the existing cloud-assisted CS2 session. Selected
+// direct/relay endpoint identity is available through TransportStats.
+func DialCloud(p2pID, relayHost string) (*Conn, error) {
+	return DialCloudWithOptions(p2pID, relayHost, TransportOptions{})
+}
+
+func DialCloudWithOptions(p2pID, relayHost string, options TransportOptions) (*Conn, error) {
+	options, err := options.normalized()
+	if err != nil {
+		return nil, err
+	}
+	conn, err := cloudHandshakeWithSource(p2pID, relayHost, options.RelayOnly, options.CloudSourceIP)
+	if err != nil {
+		return nil, err
+	}
+	return newConn(conn, options), nil
 }
 
 // cs2CryptoKey is the universal key string used by the CS2-Network
@@ -140,22 +195,22 @@ func encryptP2P(plain []byte) []byte {
 func buildP2PIDBlock(p2pID string) ([]byte, error) {
 	parts := strings.Split(p2pID, "-")
 	if len(parts) != 3 {
-		return nil, fmt.Errorf("cs2 cloud: invalid p2p_id format: %s", p2pID)
+		return nil, errors.New("cs2 cloud: invalid p2p_id format")
 	}
 	prefix := parts[0]
 	numStr := parts[1]
 	suffix := parts[2]
 
 	if len(prefix) > 6 {
-		return nil, fmt.Errorf("cs2 cloud: p2p_id prefix too long: %s", prefix)
+		return nil, errors.New("cs2 cloud: p2p_id prefix too long")
 	}
 	if len(suffix) > 5 {
-		return nil, fmt.Errorf("cs2 cloud: p2p_id suffix too long: %s", suffix)
+		return nil, errors.New("cs2 cloud: p2p_id suffix too long")
 	}
 
 	num, err := strconv.ParseUint(numStr, 10, 32)
 	if err != nil {
-		return nil, fmt.Errorf("cs2 cloud: invalid p2p_id num %q: %w", numStr, err)
+		return nil, errors.New("cs2 cloud: invalid p2p_id number")
 	}
 
 	block := make([]byte, 20)
@@ -372,6 +427,9 @@ func registerCloudSession(uc *udpConn, p2pID string, relays []*net.UDPAddr, loca
 		return nil, fmt.Errorf("cs2 cloud: register session: %w", err)
 	}
 	uc.addr = peer
+	if uc.route == "" {
+		uc.route = directRoute(peer.IP)
+	}
 	return uc, nil
 }
 
@@ -422,9 +480,17 @@ func siblingRelays(relayHost string) []string {
 }
 
 func cloudHandshake(p2pID, relayHost string) (net.Conn, error) {
+	return cloudHandshakeMode(p2pID, relayHost, false)
+}
+
+func cloudHandshakeMode(p2pID, relayHost string, relayOnly bool) (net.Conn, error) {
+	return cloudHandshakeWithSource(p2pID, relayHost, relayOnly, nil)
+}
+
+func cloudHandshakeWithSource(p2pID, relayHost string, relayOnly bool, sourceIP net.IP) (net.Conn, error) {
 	started := time.Now()
 	sessionID := cloudSessionCounter.Add(1)
-	udp, err := newUDPConn(relayHost, 32100)
+	udp, err := newUDPConnFrom(relayHost, 32100, sourceIP)
 	if err != nil {
 		return nil, err
 	}
@@ -435,7 +501,10 @@ func cloudHandshake(p2pID, relayHost string) (net.Conn, error) {
 	if la, ok := uc.UDPConn.LocalAddr().(*net.UDPAddr); ok {
 		localPort = uint16(la.Port)
 	}
-	localIP := detectOutboundIP(relayHost)
+	localIP := sourceIP
+	if localIP == nil {
+		localIP = detectOutboundIP(relayHost)
+	}
 	relayAddrs := make([]*net.UDPAddr, 0, 4)
 	for _, rip := range siblingRelays(relayHost) {
 		relayAddrs = append(relayAddrs, &net.UDPAddr{IP: net.ParseIP(rip), Port: 32100})
@@ -463,7 +532,7 @@ func cloudHandshake(p2pID, relayHost string) (net.Conn, error) {
 
 	ping := []byte{magic, 0x00, 0x00, 0x00}
 
-	fmt.Printf("cs2 dbg tx20 %x\ncs2 dbg tx67 %x\n", req20, req67)
+	fmt.Printf("cs2: cloud lookup started relays=%d\n", len(relayAddrs))
 	// ---- Phase A: ping + 0x20 burst to EVERY relay (app-verified) ----
 	for _, ra := range relayAddrs {
 		uc.addr = ra
@@ -486,8 +555,8 @@ func cloudHandshake(p2pID, relayHost string) (net.Conn, error) {
 	}
 	// Every public address the relays reported for the camera.
 	var camPubs []*net.UDPAddr
-	// The camera's LAN addresses. Reachable when the camera shares the
-	// server's LAN; otherwise the punches go nowhere.
+	// The camera's LAN addresses. Reachable when the camera shares Argus's
+	// LAN (the gate); otherwise the punches go nowhere.
 	var camLAN []*net.UDPAddr
 	var mediaToks []handoffTok
 	var wanIP net.IP
@@ -505,7 +574,7 @@ func cloudHandshake(p2pID, relayHost string) (net.Conn, error) {
 		if n >= 4 && buf[0] == magic {
 			switch buf[1] {
 			case 0x40, 0x82, 0x69, 0x01, 0x21, 0x84, 0x28, 0x71, 0x73, 0x81:
-				fmt.Printf("cs2 dbg rx t=0x%02x: %x\n", buf[1], buf[:n])
+				fmt.Printf("cs2: handshake message type=%02x length=%d\n", buf[1], n)
 			}
 		}
 		if n < 4 || buf[0] != magic {
@@ -539,7 +608,7 @@ func cloudHandshake(p2pID, relayHost string) (net.Conn, error) {
 					natInfo = make([]byte, n)
 					copy(natInfo, buf[:n])
 				}
-				if ip.IsPrivate() && ip.To4() != nil {
+				if !relayOnly && ip.IsPrivate() && ip.To4() != nil {
 					seen := false
 					for _, a := range camLAN {
 						if a.IP.Equal(ip) && a.Port == port {
@@ -639,6 +708,9 @@ func cloudHandshake(p2pID, relayHost string) (net.Conn, error) {
 		}
 	}
 	sweepCam := func() {
+		if relayOnly {
+			return
+		}
 		targets := camPubs
 		if ca := latestCamAddr(); len(targets) == 0 &&
 			!ca.IP.IsPrivate() && !ca.IP.IsLoopback() && ca.IP.To4() != nil {
@@ -654,14 +726,22 @@ func cloudHandshake(p2pID, relayHost string) (net.Conn, error) {
 	}
 
 	// ---- Phase C: fast collect 0x82 endpoints while racing direct punch ----
-	// Xiaomi Home's direct punch succeeds within ~50 ms; the shop's router
-	// moves the camera's port, so keep sweeping port±3 for 1.5 s before
-	// any fallback (the relay paths below take seconds when they fail).
+	// Xiaomi Home's direct punch succeeds within ~50 ms; overlap direct
+	// punches briefly (350ms, or 150ms for relayOnly) and start relay-forwarded
+	// punches early so symmetric-NAT cameras enter Phase E without a 1.5s sleep.
 	sweepCam()
-	cEnd := time.Now().Add(1500 * time.Millisecond)
+	for _, ra := range relayAddrs {
+		uc.addr = ra
+		_, _ = uc.Write(punch)
+	}
+	waitPhaseC := 350 * time.Millisecond
+	if relayOnly {
+		waitPhaseC = 150 * time.Millisecond
+	}
+	cEnd := time.Now().Add(waitPhaseC)
 	lastSweep := time.Now()
 	for time.Now().Before(cEnd) {
-		if time.Since(lastSweep) > 250*time.Millisecond {
+		if time.Since(lastSweep) > 150*time.Millisecond {
 			sweepCam()
 			lastSweep = time.Now()
 		}
@@ -669,7 +749,7 @@ func cloudHandshake(p2pID, relayHost string) (net.Conn, error) {
 		n, from, err := uc.UDPConn.ReadFromUDP(buf)
 		if err == nil {
 			collect(n)
-			if n >= 4 && buf[0] == magic && from != nil {
+			if !relayOnly && n >= 4 && buf[0] == magic && from != nil {
 				if buf[1] == msgP2PRdyUDP {
 					fmt.Printf("cs2 dbg direct punch SUCCESS (early) from %s\n", from)
 					return finish(from)
@@ -736,10 +816,10 @@ func cloudHandshake(p2pID, relayHost string) (net.Conn, error) {
 			if n >= 4 && buf[0] == magic && from != nil {
 				if buf[1] == 0x71 {
 					chosen = from
-				} else if buf[1] == msgP2PRdyUDP {
+				} else if !relayOnly && buf[1] == msgP2PRdyUDP {
 					fmt.Printf("cs2 dbg direct punch SUCCESS (stage 1) from %s\n", from)
 					return finish(from)
-				} else if buf[1] == msgPunchPkt {
+				} else if !relayOnly && buf[1] == msgPunchPkt {
 					uc.addr = from
 					_, _ = uc.Write(punch)
 					_, _ = uc.Write([]byte{magic, msgP2PRdyUDP, 0x00, 0x00})
@@ -764,11 +844,11 @@ func cloudHandshake(p2pID, relayHost string) (net.Conn, error) {
 					copy(sessNonce[:], buf[4:8])
 					sessPort = binary.BigEndian.Uint16(buf[8:10])
 					got73 = true
-					fmt.Printf("cs2 dbg 73: chosen=%s sessPort=%d nonce=%x\n", chosen, sessPort, sessNonce)
-				} else if buf[1] == msgP2PRdyUDP {
+					fmt.Printf("cs2: relay session endpoint=%s port=%d\n", chosen, sessPort)
+				} else if !relayOnly && buf[1] == msgP2PRdyUDP {
 					fmt.Printf("cs2 dbg direct punch SUCCESS (stage 2) from %s\n", from)
 					return finish(from)
-				} else if buf[1] == msgPunchPkt {
+				} else if !relayOnly && buf[1] == msgPunchPkt {
 					uc.addr = from
 					_, _ = uc.Write(punch)
 					_, _ = uc.Write([]byte{magic, msgP2PRdyUDP, 0x00, 0x00})
@@ -800,7 +880,7 @@ func cloudHandshake(p2pID, relayHost string) (net.Conn, error) {
 			p83Sess = append(p83Sess, block[:17]...)
 			p83Sess = append(p83Sess, 0, 0, 0, 0, 0, 0, 0)
 
-			fmt.Printf("cs2 dbg tx80 immediate: relays=%d chosen=%s sessPort=%d nonce=%x\n", len(relaySeen), chosen, sessPort, sessNonce)
+			fmt.Printf("cs2: relay introduction relays=%d endpoint=%s port=%d\n", len(relaySeen), chosen, sessPort)
 			for _, ra := range relaySeen {
 				uc.addr = ra
 				for i := 0; i < 5; i++ {
@@ -880,11 +960,17 @@ func cloudHandshake(p2pID, relayHost string) (net.Conn, error) {
 			}
 			switch buf[1] {
 			case msgPunchPkt:
+				if relayOnly {
+					continue
+				}
 				fmt.Printf("cs2 dbg rx msgPunchPkt from %s, echoing punch and sending msgP2PRdyUDP\n", from)
 				uc.addr = from
 				_, _ = uc.Write(punch)
 				_, _ = uc.Write([]byte{magic, msgP2PRdyUDP, 0x00, 0x00})
 			case msgP2PRdyUDP:
+				if relayOnly {
+					continue
+				}
 				fmt.Printf("cs2 dbg direct punch SUCCESS from %s\n", from)
 				return finish(from)
 			case 0x81:
@@ -898,14 +984,18 @@ func cloudHandshake(p2pID, relayHost string) (net.Conn, error) {
 			case msgMediaPunchAck, 0x28:
 				if sessFrom == nil {
 					sessFrom = from
-					sessExpiry = time.Now().Add(1200 * time.Millisecond)
-					fmt.Printf("cs2 dbg rx mediaPunchAck/0x28 from %s, setting 1.2s direct punch window (%d cam addrs)\n", from, len(camPubs))
+					directGrace := 400 * time.Millisecond
+					if relayOnly {
+						directGrace = 0
+					}
+					sessExpiry = time.Now().Add(directGrace)
+					fmt.Printf("cs2 dbg rx mediaPunchAck/0x28 from %s, setting %v direct punch window (%d cam addrs)\n", from, directGrace, len(camPubs))
 					sweepCam()
 				}
 				if buf[1] == 0x28 && n >= 52 && buf[5] == 0x02 {
 					peerPort := binary.LittleEndian.Uint16(buf[46:48])
 					peerIP := net.IPv4(buf[51], buf[50], buf[49], buf[48])
-					if !peerIP.IsPrivate() && !peerIP.IsLoopback() && peerIP.To4() != nil && peerPort != 0 {
+					if !relayOnly && !peerIP.IsPrivate() && !peerIP.IsLoopback() && peerIP.To4() != nil && peerPort != 0 {
 						peerAddr := &net.UDPAddr{IP: peerIP, Port: int(peerPort)}
 						fmt.Printf("cs2 dbg 0x28 peer addr: %s, sweeping punches\n", peerAddr)
 						for dp := -3; dp <= 3; dp++ {
@@ -937,7 +1027,8 @@ func cloudHandshake(p2pID, relayHost string) (net.Conn, error) {
 			}
 		}
 		if sessFrom != nil {
-			fmt.Printf("cs2 dbg relay-media SUCCESS, sessFrom=%s\n", sessFrom)
+			fmt.Printf("cs2: relay-media connected peer=%s\n", sessFrom)
+			uc.route = "relay"
 			return finish(sessFrom)
 		}
 		fmt.Printf("cs2 cloud: relay-media session failed (tokens=%d got73=%v relays=%d)\n", len(mediaToks), got73, len(relaySeen))
@@ -946,45 +1037,48 @@ func cloudHandshake(p2pID, relayHost string) (net.Conn, error) {
 	// ---- Phase D: legacy direct punch (punchable cameras) — but keep
 	// collecting 0x82 handoffs meanwhile; the camera may only register
 	// with relay-media seconds after waking. ----
-	uc.addr = camAddr
-	_ = uc.UDPConn.SetReadDeadline(time.Time{})
-	_ = udp.SetDeadline(time.Now().Add(6 * time.Second))
-	if _, err = uc.Write(reqF9); err != nil {
-		_ = udp.Close()
-		return nil, fmt.Errorf("cs2 cloud: send 0xF9: %w", err)
-	}
-	sweepCam()
-	directOK := false
-	p2 := time.Now().Add(4 * time.Second)
-	var lastPunch time.Time
-	for time.Now().Before(p2) {
-		if time.Since(lastPunch) > 500*time.Millisecond {
-			sweepCam()
-			lastPunch = time.Now()
+	if !relayOnly {
+		uc.addr = camAddr
+		_ = uc.UDPConn.SetReadDeadline(time.Time{})
+		_ = udp.SetDeadline(time.Now().Add(6 * time.Second))
+		if _, err = uc.Write(reqF9); err != nil {
+			_ = udp.Close()
+			return nil, fmt.Errorf("cs2 cloud: send 0xF9: %w", err)
 		}
-		_ = uc.UDPConn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
-		n, _, err := uc.UDPConn.ReadFromUDP(buf)
-		if err != nil {
-			if ne, ok := err.(net.Error); ok && ne.Timeout() {
-				continue
+		sweepCam()
+		var directPeer *net.UDPAddr
+		p2 := time.Now().Add(4 * time.Second)
+		var lastPunch time.Time
+		for time.Now().Before(p2) {
+			if time.Since(lastPunch) > 500*time.Millisecond {
+				sweepCam()
+				lastPunch = time.Now()
 			}
-			break
-		}
-		collect(n)
-		if n >= 4 && buf[0] == magic {
-			if buf[1] == msgPunchPkt {
-				fmt.Printf("cs2 dbg phase D rx msgPunchPkt, echoing punch\n")
-				uc.addr = camAddr
-				_, _ = uc.Write(punch)
-				_, _ = uc.Write([]byte{magic, msgP2PRdyUDP, 0x00, 0x00})
-			} else if buf[1] == msgP2PRdyUDP {
-				directOK = true
+			_ = uc.UDPConn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+			n, from, err := uc.UDPConn.ReadFromUDP(buf)
+			if err != nil {
+				if ne, ok := err.(net.Error); ok && ne.Timeout() {
+					continue
+				}
 				break
 			}
+			collect(n)
+			if n >= 4 && buf[0] == magic && from != nil {
+				if buf[1] == msgPunchPkt {
+					fmt.Printf("cs2 dbg phase D rx msgPunchPkt, echoing punch\n")
+					uc.addr = from
+					_, _ = uc.Write(punch)
+					_, _ = uc.Write([]byte{magic, msgP2PRdyUDP, 0x00, 0x00})
+				} else if buf[1] == msgP2PRdyUDP {
+					directPeer = from
+					break
+				}
+			}
 		}
-	}
-	if directOK {
-		return finish(uc.addr)
+		if directPeer != nil {
+			return finish(directPeer)
+		}
+
 	}
 
 	// ---- Phase F: legacy punch through the relay (proven path for punchable
@@ -1008,6 +1102,7 @@ func cloudHandshake(p2pID, relayHost string) (net.Conn, error) {
 		}
 	}
 	if relayOK {
+		uc.route = "relay"
 		return finish(uc.addr)
 	}
 	fmt.Printf("cs2 cloud: relay punch failed, trying relay-media handoff\n")
@@ -1018,18 +1113,145 @@ func cloudHandshake(p2pID, relayHost string) (net.Conn, error) {
 
 type Conn struct {
 	net.Conn
-	isTCP bool
+	wireGate            chan struct{}
+	lifetime            context.Context
+	stop                context.CancelFunc
+	deadlineMu          sync.Mutex
+	writeDeadline       time.Time
+	activeWriteDeadline time.Time
+	isTCP               bool
+	options             TransportOptions
+	initOnce            sync.Once
+	done                chan struct{}
+	errMu               sync.Mutex
+	err                 error
+	seqCh0              uint16
+	seqCh3              uint16
+	packetMu            sync.Mutex
+	channelsMu          sync.RWMutex
+	channels            [4]*dataChannel
+	cmdMu               sync.Mutex
+	cmdAck              atomic.Pointer[commandAck]
+	rdtMu               sync.Mutex
+	rdt                 *RDTChannel
+	rdtAck              atomic.Pointer[commandAck]
+	statsMu             sync.Mutex
+	mediaAcks           *mediaAckBatch
+	closeOnce           sync.Once
+	closeErr            error
+}
 
-	err    error
-	seqCh0 uint16
-	seqCh3 uint16
+func (c *Conn) initialize() {
+	c.initOnce.Do(func() {
+		c.done = make(chan struct{})
+		c.wireGate = make(chan struct{}, 1)
+		c.lifetime, c.stop = context.WithCancel(context.Background())
+		c.options, _ = c.options.normalized()
+		if v := c.channels[2]; v != nil {
+			v.live = true
+			v.gapTimeout = c.options.GapTimeout
+		}
+	})
+}
 
-	channels [4]*dataChannel
+func (c *Conn) channel(ch byte) *dataChannel {
+	c.channelsMu.RLock()
+	defer c.channelsMu.RUnlock()
+	if int(ch) >= len(c.channels) {
+		return nil
+	}
+	return c.channels[ch]
+}
 
-	cmdMu     sync.Mutex
-	cmdAck    atomic.Pointer[commandAck]
-	closeOnce sync.Once
-	closeErr  error
+func (c *Conn) fail(err error) {
+	c.errMu.Lock()
+	if c.err == nil {
+		c.err = err
+	}
+	c.errMu.Unlock()
+}
+
+// Writes share a cancellable gate so a CH1 deadline cannot expire a concurrent
+// CH0/CH2 write. Every socket write has a finite bound, including TCP stalls.
+func (c *Conn) write(ctx context.Context, b []byte) (int, error) {
+	return c.writeWire(ctx, b, false)
+}
+func (c *Conn) Write(b []byte) (int, error) { return c.write(context.Background(), b) }
+func (c *Conn) writeWire(ctx context.Context, b []byte, closing bool) (int, error) {
+	c.initialize()
+	op, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var stop func() bool
+	if !closing {
+		stop = context.AfterFunc(c.lifetime, cancel)
+		defer stop()
+	}
+	if err := op.Err(); err != nil {
+		return 0, err
+	}
+	select {
+	case c.wireGate <- struct{}{}:
+	case <-op.Done():
+		return 0, op.Err()
+	}
+	defer func() { <-c.wireGate }()
+	if err := op.Err(); err != nil {
+		return 0, err
+	}
+	deadline := time.Now().Add(time.Second)
+	if d, ok := op.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	c.deadlineMu.Lock()
+	c.activeWriteDeadline = deadline
+	if !closing && !c.writeDeadline.IsZero() && c.writeDeadline.Before(deadline) {
+		deadline = c.writeDeadline
+	}
+	err := c.Conn.SetWriteDeadline(deadline)
+	c.deadlineMu.Unlock()
+	if err != nil {
+		c.deadlineMu.Lock()
+		c.activeWriteDeadline = time.Time{}
+		c.deadlineMu.Unlock()
+		return 0, err
+	}
+	interrupted := make(chan struct{})
+	interrupt := context.AfterFunc(op, func() {
+		c.deadlineMu.Lock()
+		_ = c.Conn.SetWriteDeadline(time.Now())
+		c.deadlineMu.Unlock()
+		close(interrupted)
+	})
+	n, err := c.Conn.Write(b)
+	if !interrupt() {
+		<-interrupted
+	}
+	c.deadlineMu.Lock()
+	c.activeWriteDeadline = time.Time{}
+	_ = c.Conn.SetWriteDeadline(c.writeDeadline)
+	c.deadlineMu.Unlock()
+	if op.Err() != nil {
+		return n, op.Err()
+	}
+	if err == nil && n != len(b) {
+		err = io.ErrShortWrite
+	}
+	return n, err
+}
+func (c *Conn) SetWriteDeadline(t time.Time) error {
+	c.deadlineMu.Lock()
+	defer c.deadlineMu.Unlock()
+	c.writeDeadline = t
+	if !c.activeWriteDeadline.IsZero() && (t.IsZero() || c.activeWriteDeadline.Before(t)) {
+		t = c.activeWriteDeadline
+	}
+	return c.Conn.SetWriteDeadline(t)
+}
+func (c *Conn) SetDeadline(t time.Time) error {
+	if err := c.Conn.SetReadDeadline(t); err != nil {
+		return err
+	}
+	return c.SetWriteDeadline(t)
 }
 
 type handoffTok struct {
@@ -1061,13 +1283,16 @@ const (
 	msgCloudAuth     = 0xF9 // cs2 cloud-relay: client -> relay, encrypted session auth
 )
 
-func handshake(host, transport string) (net.Conn, error) {
+func handshakeUntil(host, transport string, deadline time.Time) (net.Conn, error) {
 	conn, err := newUDPConn(host, 32108)
 	if err != nil {
 		return nil, err
 	}
 
-	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	if err = conn.SetDeadline(deadline); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
 
 	req := []byte{magic, msgLanSearch, 0, 0}
 	res, err := conn.(*udpConn).WriteUntil(req, func(res []byte) bool {
@@ -1100,13 +1325,14 @@ func handshake(host, transport string) (net.Conn, error) {
 	if res[1] == msgTCP {
 		_ = conn.Close()
 		//host := fmt.Sprintf("%d.%d.%d.%d:%d", b[31], b[30], b[29], b[28], uint16(b[27])<<8|uint16(b[26]))
-		return newTCPConn(conn.RemoteAddr().String())
+		return newTCPConnUntil(conn.RemoteAddr().String(), deadline)
 	}
 
 	return conn, nil
 }
 
 func (c *Conn) worker() {
+	c.initialize()
 	udpDone := make(chan struct{})
 	var udpWG sync.WaitGroup
 	defer func() {
@@ -1116,8 +1342,13 @@ func (c *Conn) worker() {
 		// Otherwise streams.reconnect keeps this socket until a replacement
 		// login succeeds, which can be refused while the old peer still exists.
 		_ = c.Close()
-		c.channels[0].Close()
-		c.channels[2].Close()
+		c.channelsMu.RLock()
+		defer c.channelsMu.RUnlock()
+		for _, channel := range c.channels {
+			if channel != nil {
+				channel.finish(c.Error())
+			}
+		}
 	}()
 
 	// UDP keepalive: NAT mappings and relay sessions expire without traffic.
@@ -1128,27 +1359,38 @@ func (c *Conn) worker() {
 	// shorter than the five-second media read deadline.
 	var mediaAcks *mediaAckBatch
 	if !c.isTCP {
-		mediaAcks = &mediaAckBatch{writer: c.Conn}
+		mediaAcks = &mediaAckBatch{writer: c}
+		c.statsMu.Lock()
+		c.mediaAcks = mediaAcks
+		c.statsMu.Unlock()
 		udpWG.Add(1)
 		go func() {
 			defer udpWG.Done()
 			t := time.NewTicker(time.Second)
 			defer t.Stop()
-			ackTick := time.NewTicker(20 * time.Millisecond)
+			gapTick := time.NewTicker(10 * time.Millisecond)
+			defer gapTick.Stop()
+			ackTick := time.NewTicker(c.options.ACKInterval)
 			defer ackTick.Stop()
 			for {
 				select {
 				case <-udpDone:
 					_ = mediaAcks.Flush()
 					return
+				case now := <-gapTick.C:
+					if err := c.channel(2).checkGap(now); err != nil {
+						c.fail(err)
+						_ = c.Close()
+						return
+					}
 				case <-ackTick.C:
 					if err := mediaAcks.Flush(); err != nil {
-						fmt.Printf("cs2: media acknowledgement failed: %v\n", err)
-						_ = c.Conn.Close()
+						c.fail(fmt.Errorf("cs2: media acknowledgement failed: %w", err))
+						_ = c.Close()
 						return
 					}
 				case <-t.C:
-					_, _ = c.Conn.Write([]byte{magic, msgPing, 0, 0})
+					_, _ = c.write(context.Background(), []byte{magic, msgPing, 0, 0})
 				}
 			}
 		}()
@@ -1160,19 +1402,14 @@ func (c *Conn) worker() {
 	buf := make([]byte, 1200)
 
 	for {
-		if v := c.channels[2]; v != nil && time.Since(statAt) >= 10*time.Second {
+		if time.Since(statAt) >= 10*time.Second {
 			statAt = time.Now()
-			srcs := ""
-			if u, ok := c.Conn.(*udpConn); ok {
-				srcs = u.takeSources()
-			}
-			fmt.Printf("cs2 stats %s video: inorder=%d dup=%d ahead=%d full=%d acks=%d maxgap=%d buffered=%d from:%s\n",
-				c.Conn.RemoteAddr(), v.statInOrder, v.statDup, v.statAhead, v.statFull, v.statAcks, v.statMaxGap, len(v.pushBuf), srcs)
-			v.statInOrder, v.statDup, v.statAhead, v.statFull, v.statAcks, v.statMaxGap = 0, 0, 0, 0, 0, 0
+			s := c.TransportStats()
+			fmt.Printf("cs2 stats peer=%s route=%s ack_interval_ms=%d ack_datagrams=%d ack_entries=%d video=%+v\n", s.Peer, s.Route, s.ACKIntervalMS, s.ACKDatagrams, s.ACKEntries, s.Channels[2])
 		}
 		n, err := c.Conn.Read(buf)
 		if err != nil {
-			c.err = fmt.Errorf("%s: %w", "cs2", err)
+			c.fail(fmt.Errorf("cs2: %w", err))
 			return
 		}
 		if n < 4 || buf[0] != magic {
@@ -1186,18 +1423,18 @@ func (c *Conn) worker() {
 		// 6  0000  seq
 		switch buf[1] {
 		case msgDrw:
-			if n < 8 || int(buf[5]) >= len(c.channels) || c.channels[buf[5]] == nil {
-				c.err = fmt.Errorf("cs2: invalid data channel header")
+			if n < 8 || buf[4] != magicDrw || int(binary.BigEndian.Uint16(buf[2:4])) != n-4 || c.channel(buf[5]) == nil {
+				c.fail(errors.New("cs2: invalid data channel header"))
 				return
 			}
 			ch := buf[5]
-			channel := c.channels[ch]
+			channel := c.channel(ch)
 
 			if c.isTCP {
 				// For TCP we should send ping every second to keep connection alive.
 				// Based on PCAP analysis: official Mi Home app sends PING every ~1s.
 				if now := time.Now(); now.After(keepaliveTS) {
-					_, _ = c.Conn.Write([]byte{magic, msgPing, 0, 0})
+					_, _ = c.write(context.Background(), []byte{magic, msgPing, 0, 0})
 					keepaliveTS = now.Add(time.Second)
 				}
 
@@ -1210,25 +1447,47 @@ func (c *Conn) worker() {
 				pushed, err = channel.PushSeq(seq, buf[8:n])
 
 				if pushed >= 0 {
-					channel.statAcks++
-					// Xiaomi groups up to 17 CH2 sequences, flushing within
-					// about 20ms. Keep CH0 immediate for command latency.
+					channel.recordACK()
+					// LAN peers see RTT <1ms where a 5ms batch wait causes massive RTO
+					// retransmits; acknowledge CH2 immediately on LAN, batch otherwise.
 					if ch == 2 {
-						err = mediaAcks.Add(seq)
+						var ackErr error
+						if c.isLANPeer() {
+							ack := []byte{magic, msgDrwAck, 0, 6, magicDrw, ch, 0, 1, seqHI, seqLO}
+							_, ackErr = c.write(context.Background(), ack)
+							mediaAcks.RecordImmediate()
+						} else {
+							ackErr = mediaAcks.Add(seq)
+						}
+						if err == nil {
+							err = ackErr
+						}
 					} else {
 						ack := []byte{magic, msgDrwAck, 0, 6, magicDrw, ch, 0, 1, seqHI, seqLO}
-						_, err = c.Conn.Write(ack)
+						_, ackErr := c.write(context.Background(), ack)
+						if err == nil {
+							err = ackErr
+						}
 					}
 				}
 			}
 
 			if err != nil {
-				c.err = fmt.Errorf("%s: %w", "cs2", err)
+				if ch == 1 {
+					channel.finish(err)
+					c.rdtMu.Lock()
+					if c.rdt != nil {
+						c.rdt.cancel()
+					}
+					c.rdtMu.Unlock()
+					continue
+				}
+				c.fail(fmt.Errorf("cs2: %w", err))
 				return
 			}
 
 		case msgPing:
-			_, _ = c.Conn.Write([]byte{magic, msgPong, 0, 0})
+			_, _ = c.write(context.Background(), []byte{magic, msgPong, 0, 0})
 		case 0x28:
 			if n >= 6 {
 				echo := make([]byte, n)
@@ -1252,16 +1511,17 @@ func (c *Conn) worker() {
 						}
 					}
 				}
-				_, _ = c.Conn.Write(echo)
+				_, _ = c.write(context.Background(), echo)
 			}
 		case msgClose:
-			_, _ = c.Conn.Write([]byte{magic, msgCloseAck, 0, 0})
-			c.err = io.EOF
+			_, _ = c.write(context.Background(), []byte{magic, msgCloseAck, 0, 0})
+			c.fail(io.EOF)
 			_ = c.close(false)
 			return
 		case msgPong, msgP2PRdyUDP, msgP2PRdyTCP, msgCloseAck, msgMediaPunch, msgMediaPunchAck, msgMediaProbeAck, msgMediaHandoff, 0x81, 0x69: // skip it
 		case msgDrwAck: // only for UDP
 			c.acknowledgeCommand(buf[:n])
+			c.acknowledgeRDT(buf[:n])
 		default:
 			fmt.Printf("cs2: unknown message type=%02x length=%d\n", buf[1], n)
 		}
@@ -1281,12 +1541,16 @@ func (c *Conn) Protocol() string {
 func (c *Conn) Close() error { return c.close(true) }
 
 func (c *Conn) close(notify bool) error {
+	c.initialize()
 	c.closeOnce.Do(func() {
+		close(c.done)
+		c.stop()
 		if notify {
 			// A media read timeout may also have expired SetDeadline's write
 			// deadline. Give the close datagram its own small bounded window.
-			_ = c.Conn.SetWriteDeadline(time.Now().Add(100 * time.Millisecond))
-			_, _ = c.Conn.Write([]byte{magic, msgClose, 0, 0})
+			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+			_, _ = c.writeWire(ctx, []byte{magic, msgClose, 0, 0}, true)
+			cancel()
 		}
 		c.closeErr = c.Conn.Close()
 	})
@@ -1298,6 +1562,8 @@ func (c *Conn) Version() string {
 }
 
 func (c *Conn) Error() error {
+	c.errMu.Lock()
+	defer c.errMu.Unlock()
 	if c.err != nil {
 		return c.err
 	}
@@ -1305,9 +1571,12 @@ func (c *Conn) Error() error {
 }
 
 func (c *Conn) ReadCommand() (cmd uint32, data []byte, err error) {
-	buf, ok := c.channels[0].Pop()
+	buf, ok := c.channel(0).Pop()
 	if !ok {
 		return 0, nil, c.Error()
+	}
+	if len(buf) < 4 {
+		return 0, nil, errors.New("cs2: short command frame")
 	}
 	cmd = binary.LittleEndian.Uint32(buf)
 	data = buf[4:]
@@ -1315,6 +1584,10 @@ func (c *Conn) ReadCommand() (cmd uint32, data []byte, err error) {
 }
 
 func (c *Conn) WriteCommand(cmd uint32, data []byte) error {
+	if len(data) > 1184 {
+		return ErrFrameSize
+	}
+	c.initialize()
 	c.cmdMu.Lock()
 	defer c.cmdMu.Unlock()
 
@@ -1323,7 +1596,7 @@ func (c *Conn) WriteCommand(cmd uint32, data []byte) error {
 	c.seqCh0++
 
 	if c.isTCP {
-		_, err := c.Conn.Write(req)
+		_, err := c.write(context.Background(), req)
 		return err
 	}
 
@@ -1333,12 +1606,14 @@ func (c *Conn) WriteCommand(cmd uint32, data []byte) error {
 	timeout := time.NewTicker(time.Second)
 	defer timeout.Stop()
 	for attempt := 0; attempt < 5; attempt++ {
-		if _, err := c.Conn.Write(req); err != nil {
+		if _, err := c.write(context.Background(), req); err != nil {
 			return err
 		}
 		select {
 		case <-ack.done:
 			return nil
+		case <-c.done:
+			return c.Error()
 		case <-timeout.C:
 		}
 	}
@@ -1352,48 +1627,47 @@ type commandAck struct {
 }
 
 func (c *Conn) acknowledgeCommand(b []byte) {
-	if len(b) < 10 || b[4] != magicDrw || b[5] != 0 {
-		return
-	}
-	ack := c.cmdAck.Load()
-	if ack == nil {
-		return
-	}
-	count := int(binary.BigEndian.Uint16(b[6:8]))
-	if 8+count*2 > len(b) {
-		return
-	}
-	for i := 0; i < count; i++ {
-		if binary.BigEndian.Uint16(b[8+2*i:]) == ack.seq {
-			ack.once.Do(func() { close(ack.done) })
-			return
-		}
-	}
+	acknowledgeChannel(b, 0, c.cmdAck.Load())
 }
 
 type mediaAckBatch struct {
-	writer io.Writer
-	mu     sync.Mutex
-	seqs   []uint16
+	writer             io.Writer
+	mu                 sync.Mutex
+	seqs               []uint16
+	firstAt            time.Time
+	datagrams, entries int64
+	maxDelay           time.Duration
 }
 
-func (a *mediaAckBatch) Add(seq uint16) error {
+func (a *mediaAckBatch) RecordImmediate() {
+	a.mu.Lock()
+	a.datagrams++
+	a.entries++
+	a.mu.Unlock()
+}
+
+func (a *mediaAckBatch) Add(seq uint16) error { return a.addAt(seq, time.Now()) }
+func (a *mediaAckBatch) addAt(seq uint16, now time.Time) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if len(a.seqs) == 0 {
+		a.firstAt = now
+	}
 	a.seqs = append(a.seqs, seq)
 	if len(a.seqs) >= 17 {
-		return a.flush()
+		return a.flushAt(now)
 	}
 	return nil
 }
 
-func (a *mediaAckBatch) Flush() error {
+func (a *mediaAckBatch) Flush() error { return a.flushAtTime(time.Now()) }
+func (a *mediaAckBatch) flushAtTime(now time.Time) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.flush()
+	return a.flushAt(now)
 }
 
-func (a *mediaAckBatch) flush() error {
+func (a *mediaAckBatch) flushAt(now time.Time) error {
 	if len(a.seqs) == 0 {
 		return nil
 	}
@@ -1407,6 +1681,11 @@ func (a *mediaAckBatch) flush() error {
 	if _, err := a.writer.Write(b); err != nil {
 		return err
 	}
+	a.datagrams++
+	a.entries += int64(len(a.seqs))
+	if delay := now.Sub(a.firstAt); delay > a.maxDelay {
+		a.maxDelay = delay
+	}
 	a.seqs = a.seqs[:0]
 	return nil
 }
@@ -1414,14 +1693,22 @@ func (a *mediaAckBatch) flush() error {
 const hdrSize = 32
 
 func (c *Conn) ReadPacket() (hdr, payload []byte, err error) {
-	data, ok := c.channels[2].Pop()
+	data, ok := c.channel(2).Pop()
 	if !ok {
 		return nil, nil, c.Error()
+	}
+	if len(data) < hdrSize {
+		return nil, nil, errors.New("cs2: short media frame")
 	}
 	return data[:hdrSize], data[hdrSize:], nil
 }
 
 func (c *Conn) WritePacket(hdr, payload []byte) error {
+	if len(hdr) != hdrSize || len(payload) > 1156 {
+		return ErrFrameSize
+	}
+	c.packetMu.Lock()
+	defer c.packetMu.Unlock()
 	const offset = 12
 
 	n := hdrSize + uint32(len(payload))
@@ -1436,9 +1723,9 @@ func (c *Conn) WritePacket(hdr, payload []byte) error {
 	c.seqCh3++
 	binary.BigEndian.PutUint32(req[8:], n)
 	copy(req[offset:], hdr)
-	copy(req[offset+hdrSize:], hdr)
+	copy(req[offset+hdrSize:], payload)
 
-	_, err := c.Conn.Write(req)
+	_, err := c.write(context.Background(), req)
 	return err
 }
 
@@ -1468,41 +1755,46 @@ func marshalCmd(channel byte, seq uint16, cmd uint32, payload []byte) []byte {
 	return req
 }
 
+// Keep camera bursts in the kernel while the Go worker is briefly descheduled.
+// The host may cap this request; report the effective size rather than changing
+// global sysctls or claiming the requested memory was granted.
+const requestedUDPReceiveBuffer = 2 * 1024 * 1024
+
 func newUDPConn(host string, port int) (net.Conn, error) {
+	return newUDPConnFrom(host, port, nil)
+}
+
+func newUDPConnFrom(host string, port int, sourceIP net.IP) (net.Conn, error) {
 	// We using raw net.UDPConn, because RemoteAddr should be changed during handshake.
-	conn, err := net.ListenUDP("udp", nil)
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: sourceIP})
 	if err != nil {
 		return nil, err
 	}
+
+	if err = conn.SetReadBuffer(requestedUDPReceiveBuffer); err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("cs2: set UDP receive buffer: %w", err)
+	}
+	receiveBuffer, err := udpReceiveBufferSize(conn)
+	if err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("cs2: inspect UDP receive buffer: %w", err)
+	}
+	fmt.Printf("cs2: UDP receive buffer requested_bytes=%d effective_bytes=%d\n", requestedUDPReceiveBuffer, receiveBuffer)
 
 	addr, err := net.ResolveUDPAddr("udp", host)
 	if err != nil {
 		addr = &net.UDPAddr{IP: net.ParseIP(host), Port: port}
 	}
 
-	return &udpConn{UDPConn: conn, addr: addr}, nil
+	return &udpConn{UDPConn: conn, addr: addr, receiveBufferBytes: receiveBuffer}, nil
 }
 
 type udpConn struct {
 	*net.UDPConn
-	addr *net.UDPAddr
-
-	// Data packets per source address since the last stats line.
-	srcMu sync.Mutex
-	srcs  map[string]int
-}
-
-// takeSources returns "addr=count ..." for the packets read since the last
-// call, and resets the counts.
-func (c *udpConn) takeSources() string {
-	c.srcMu.Lock()
-	defer c.srcMu.Unlock()
-	out := ""
-	for k, v := range c.srcs {
-		out += fmt.Sprintf(" %s=%d", k, v)
-	}
-	c.srcs = nil
-	return out
+	addr               *net.UDPAddr
+	route              string
+	receiveBufferBytes int
 }
 
 func (c *udpConn) Read(b []byte) (n int, err error) {
@@ -1512,20 +1804,8 @@ func (c *udpConn) Read(b []byte) (n int, err error) {
 		if err != nil {
 			return 0, err
 		}
-		if n >= 8 && b[1] == msgDrw {
-			c.srcMu.Lock()
-			if c.srcs == nil {
-				c.srcs = map[string]int{}
-			}
-			key := addr.String()
-			if key == c.addr.String() {
-				key = "peer"
-			}
-			c.srcs[key]++
-			c.srcMu.Unlock()
-		}
 
-		if string(addr.IP) == string(c.addr.IP) || n >= 8 {
+		if addr.IP.Equal(c.addr.IP) && addr.Port == c.addr.Port {
 			//log.Printf("<- %x", b[:n])
 			return
 		}
@@ -1542,35 +1822,52 @@ func (c *udpConn) RemoteAddr() net.Addr {
 }
 
 func (c *udpConn) WriteUntil(req []byte, ok func(res []byte) bool) ([]byte, error) {
-	var t *time.Timer
-	t = time.AfterFunc(1, func() {
-		if _, err := c.Write(req); err == nil && t != nil {
-			t.Reset(time.Second)
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	target := &net.UDPAddr{IP: bytes.Clone(c.addr.IP), Port: c.addr.Port, Zone: c.addr.Zone}
+	go func() {
+		defer wg.Done()
+		timer := time.NewTimer(0)
+		defer timer.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-timer.C:
+				if _, err := c.UDPConn.WriteToUDP(req, target); err != nil {
+					return
+				}
+				timer.Reset(time.Second)
+			}
 		}
-	})
-	defer t.Stop()
-
+	}()
+	defer func() { close(done); wg.Wait() }()
 	buf := make([]byte, 1200)
-
 	for {
 		n, addr, err := c.UDPConn.ReadFromUDP(buf)
 		if err != nil {
 			return nil, err
 		}
-
-		if string(addr.IP) != string(c.addr.IP) || n < 16 {
-			continue // skip messages from another IP
+		if !addr.IP.Equal(target.IP) || n < 4 {
+			continue
 		}
-
 		if ok(buf[:n]) {
-			c.addr.Port = addr.Port
+			c.addr = addr
 			return buf[:n], nil
 		}
 	}
 }
 
 func newTCPConn(addr string) (net.Conn, error) {
-	conn, err := net.DialTimeout("tcp", addr, 3*time.Second)
+	return newTCPConnUntil(addr, time.Now().Add(3*time.Second))
+}
+func newTCPConnUntil(addr string, deadline time.Time) (net.Conn, error) {
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return nil, context.DeadlineExceeded
+	}
+	conn, err := net.DialTimeout("tcp", addr, min(remaining, 3*time.Second))
 	if err != nil {
 		return nil, err
 	}
@@ -1607,120 +1904,572 @@ func (c *tcpConn) Write(req []byte) (n int, err error) {
 	return
 }
 
+var (
+	ErrReorderTimeout  = errors.New("cs2: live missing sequence exceeded age budget; reconnect required")
+	ErrChannelOverflow = errors.New("cs2: reliable channel buffer full")
+	ErrFrameSize       = errors.New("cs2: invalid frame length")
+	ErrRDTUsed         = errors.New("cs2: RDT channel already used by this session")
+)
+
+const (
+	maxFrameSize    = 4 * 1024 * 1024
+	maxQueuedBytes  = 16 * 1024 * 1024
+	maxReorderBytes = 300 * 1024
+)
+
 func newDataChannel(pushSize, popSize int) *dataChannel {
-	c := &dataChannel{}
-	if pushSize > 0 {
-		c.pushBuf = make(map[uint16][]byte, pushSize)
-		c.pushSize = pushSize
-	}
-	if popSize >= 0 {
-		c.popBuf = make(chan []byte, popSize)
-	}
+	c := &dataChannel{pushSize: pushSize, pushBuf: make(map[uint16][]byte), popBuf: make(chan []byte, popSize)}
 	return c
 }
 
 type dataChannel struct {
-	waitSeq  uint16
-	pushBuf  map[uint16][]byte
-	pushSize int
-
-	// Receive statistics for the session log (video channel).
+	mu                                                  sync.Mutex
+	waitSeq                                             uint16
+	pushBuf                                             map[uint16][]byte
+	pushSize                                            int
+	reorderBytes                                        int
+	gapSince                                            time.Time
+	gapTimeout                                          time.Duration
+	live                                                bool
 	statInOrder, statDup, statAhead, statFull, statAcks int64
 	statMaxGap                                          int
-
-	waitData []byte
-	waitSize int
-	popBuf   chan []byte
-	dropped  int
+	waitData                                            []byte
+	waitSize                                            int
+	popBuf                                              chan []byte
+	queuedBytes                                         int
+	dropped                                             int64
+	frames                                              int64
+	lastPayload                                         time.Time
+	closed                                              bool
+	err                                                 error
 }
 
 func (c *dataChannel) Push(b []byte) error {
-	c.waitData = append(c.waitData, b...)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.push(b)
+}
 
-	for len(c.waitData) > 4 {
-		// Every new data starts with size. There can be several data inside one packet.
+func (c *dataChannel) push(b []byte) error {
+	if c.closed {
+		return nil
+	} // cancellation tombstone: never retain late data
+	c.lastPayload = time.Now()
+	// A transport datagram is bounded before Push; framing never accumulates
+	// beyond one maximum frame plus that datagram.
+	if len(c.waitData)+len(b) > maxFrameSize+1200 {
+		return ErrFrameSize
+	}
+	c.waitData = append(c.waitData, b...)
+	for {
 		if c.waitSize == 0 {
-			c.waitSize = int(binary.BigEndian.Uint32(c.waitData))
+			if len(c.waitData) < 4 {
+				break
+			}
+			n := binary.BigEndian.Uint32(c.waitData)
+			if n == 0 || n > maxFrameSize {
+				return ErrFrameSize
+			}
+			if c.live && n < hdrSize {
+				return ErrFrameSize
+			}
+			c.waitSize = int(n)
 			c.waitData = c.waitData[4:]
 		}
-		if c.waitSize > len(c.waitData) {
+		if len(c.waitData) < c.waitSize {
 			break
 		}
-
-		select {
-		case c.popBuf <- c.waitData[:c.waitSize]:
-		default:
-			// A reader that stalls for a moment (a viewer that stopped
-			// reading, or the burst when the camera moves) used to end the
-			// camera connection for every viewer. Drop this packet instead;
-			// the decoder recovers at the next keyframe.
-			c.dropped++
-			if c.dropped == 1 || c.dropped%500 == 0 {
-				fmt.Printf("cs2: pop buffer full, dropped %d packets\n", c.dropped)
+		frame := bytes.Clone(c.waitData[:c.waitSize])
+		admitted := false
+		if c.queuedBytes+len(frame) <= maxQueuedBytes {
+			select {
+			case c.popBuf <- frame:
+				c.queuedBytes += len(frame)
+				admitted = true
+			default:
 			}
 		}
-
+		if !admitted {
+			if !c.live {
+				return ErrChannelOverflow
+			}
+			c.dropped++ // only complete media frames can be discarded
+		} else {
+			c.frames++
+		}
 		c.waitData = c.waitData[c.waitSize:]
 		c.waitSize = 0
+	}
+	// Avoid retaining a whole consumed backing allocation between frames.
+	if len(c.waitData) == 0 {
+		c.waitData = nil
 	}
 	return nil
 }
 
 func (c *dataChannel) Pop() ([]byte, bool) {
 	data, ok := <-c.popBuf
+	if ok {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.closed {
+			return nil, false
+		}
+		c.queuedBytes -= len(data)
+	}
 	return data, ok
 }
 
-func (c *dataChannel) Close() {
-	close(c.popBuf)
+func (c *dataChannel) popContext(ctx context.Context, done <-chan struct{}) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-done:
+		return nil, net.ErrClosed
+	case data, ok := <-c.popBuf:
+		if !ok {
+			c.mu.Lock()
+			err := c.err
+			c.mu.Unlock()
+			if err == nil {
+				err = io.EOF
+			}
+			return nil, err
+		}
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.closed {
+			return nil, c.err
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		c.queuedBytes -= len(data)
+		return data, nil
+	}
 }
 
-// PushSeq returns how many seq were processed.
-// Returns 0 if seq was saved or processed earlier.
-// Returns -1 if seq could not be saved (buffer full or disabled).
+func (c *dataChannel) Close() { c.finish(io.EOF) }
+func (c *dataChannel) finish(err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return
+	}
+	c.closed = true
+	c.err = err
+	c.waitData = nil
+	c.waitSize = 0
+	clear(c.pushBuf)
+	c.reorderBytes = 0
+	c.gapSince = time.Time{}
+	// Reliable readers must observe a failure before any previously queued
+	// partial transaction can be mistaken for a complete successful result.
+	for {
+		select {
+		case <-c.popBuf:
+		default:
+			c.queuedBytes = 0
+			close(c.popBuf)
+			return
+		}
+	}
+}
+
+func (c *dataChannel) recordACK() { c.mu.Lock(); c.statAcks++; c.mu.Unlock() }
+func (c *dataChannel) checkGap(now time.Time) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.live && !c.closed && !c.gapSince.IsZero() && now.Sub(c.gapSince) >= c.gapTimeout {
+		return fmt.Errorf("%w (expected=%d buffered=%d reorder_bytes=%d age_ms=%d)",
+			ErrReorderTimeout, c.waitSeq, len(c.pushBuf), c.reorderBytes, now.Sub(c.gapSince).Milliseconds())
+	}
+	return nil
+}
+
+// PushSeq acknowledges retained packets and late duplicates. A full queue is
+// unacknowledged so the peer may retransmit. Live age expiry fails the entire
+// stream rather than skipping bytes or guessing where a keyframe begins.
 func (c *dataChannel) PushSeq(seq uint16, data []byte) (int, error) {
+	return c.pushSeqAt(seq, data, time.Now())
+}
+
+func (c *dataChannel) pushSeqAt(seq uint16, data []byte, now time.Time) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return 0, nil
+	}
+	if len(data) > 1192 {
+		return -1, ErrFrameSize
+	}
 	diff := int16(seq - c.waitSeq)
-	// Check if this is seq from the future.
 	if diff > 0 {
 		if int(diff) > c.statMaxGap {
 			c.statMaxGap = int(diff)
 		}
-		// Support disabled buffer.
-		if c.pushSize == 0 {
+		if c.gapSince.IsZero() {
+			c.gapSince = now
+		}
+		if _, ok := c.pushBuf[seq]; ok {
+			c.statDup++
+			return 0, nil
+		}
+		if len(c.pushBuf) >= c.pushSize || c.reorderBytes+len(data) > maxReorderBytes {
 			c.statFull++
-			return -1, nil // couldn't save seq
+			return -1, nil
 		}
-		// Check if we don't have this seq in the buffer.
-		if c.pushBuf[seq] == nil {
-			// Check if there is enough space in the buffer.
-			if len(c.pushBuf) == c.pushSize {
-				c.statFull++
-				return -1, nil // couldn't save seq
-			}
-			c.pushBuf[seq] = bytes.Clone(data)
-			c.statAhead++
-			//log.Printf("push buf wait=%d seq=%d len=%d", c.waitSeq, seq, len(c.pushBuf))
-		}
+		c.pushBuf[seq] = bytes.Clone(data)
+		c.reorderBytes += len(data)
+		c.statAhead++
 		return 0, nil
 	}
-
-	// Check if this is seq from the past.
 	if diff < 0 {
 		c.statDup++
 		return 0, nil
 	}
 	c.statInOrder++
-
 	for i := 1; ; i++ {
-		if err := c.Push(data); err != nil {
+		if err := c.push(data); err != nil {
 			return i, err
 		}
 		c.waitSeq++
-		// Check if we have next seq in the buffer.
-		if data = c.pushBuf[c.waitSeq]; data != nil {
-			delete(c.pushBuf, c.waitSeq)
-		} else {
+		var ok bool
+		data, ok = c.pushBuf[c.waitSeq]
+		if !ok {
+			if len(c.pushBuf) == 0 {
+				c.gapSince = time.Time{}
+			} else {
+				// Ordered bytes advanced past the previous missing sequence.
+				// The next hole has its own age. Keeping the old timestamp
+				// would disconnect a continuously progressing reordered stream.
+				c.gapSince = now
+			}
 			return i, nil
+		}
+		delete(c.pushBuf, c.waitSeq)
+		c.reorderBytes -= len(data)
+	}
+}
+
+// ChannelStats describes transport progress, not advancing video PTS or display
+// health. Ages are -1 until that observation exists.
+type ChannelStats struct {
+	InOrder             int64  `json:"in_order"`
+	Duplicates          int64  `json:"duplicates"`
+	Ahead               int64  `json:"ahead"`
+	Full                int64  `json:"full"`
+	ACKs                int64  `json:"acks"`
+	MaxGap              int    `json:"max_gap"`
+	Buffered            int    `json:"buffered"`
+	ReorderBytes        int    `json:"reorder_bytes"`
+	PendingFrameBytes   int    `json:"pending_frame_bytes"`
+	QueuedBytes         int    `json:"queued_bytes"`
+	CompleteFrames      int64  `json:"complete_frames"`
+	DroppedMediaFrames  int64  `json:"dropped_media_frames"`
+	GapAgeMS            int64  `json:"gap_age_ms"`
+	OrderedPayloadAgeMS int64  `json:"ordered_payload_age_ms"`
+	Closed              bool   `json:"closed"`
+	Error               string `json:"error,omitempty"`
+}
+
+type TransportStats struct {
+	LocalAddr          string           `json:"local_addr"`
+	ReceiveBufferBytes int              `json:"receive_buffer_bytes"`
+	LastError          string           `json:"last_error,omitempty"`
+	Peer               string           `json:"peer"`
+	Route              string           `json:"route"`
+	ACKIntervalMS      int64            `json:"ack_interval_ms"`
+	ACKDatagrams       int64            `json:"ack_datagrams"`
+	ACKEntries         int64            `json:"ack_entries"`
+	ACKPending         int              `json:"ack_pending"`
+	ACKMaxDelayMS      int64            `json:"ack_max_delay_ms"`
+	Channels           [4]*ChannelStats `json:"channels"`
+}
+
+func (c *Conn) isLANPeer() bool {
+	u, ok := c.Conn.(*udpConn)
+	if !ok {
+		return false
+	}
+	if u.route == "lan" {
+		return true
+	}
+	return u.route == "" && u.addr != nil && directRoute(u.addr.IP) == "lan"
+}
+
+func directRoute(ip net.IP) string {
+	if ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() {
+		return "lan"
+	}
+	return "public_direct"
+}
+
+func ageMS(now, at time.Time) int64 {
+	if at.IsZero() {
+		return -1
+	}
+	return now.Sub(at).Milliseconds()
+}
+func (c *Conn) TransportStats() TransportStats {
+	c.initialize()
+	ackMS := c.options.ACKInterval.Milliseconds()
+	if c.isLANPeer() {
+		ackMS = 0
+	}
+	s := TransportStats{Peer: c.Conn.RemoteAddr().String(), Route: "unknown", ACKIntervalMS: ackMS}
+	if local := c.Conn.LocalAddr(); local != nil {
+		s.LocalAddr = local.String()
+	}
+	c.errMu.Lock()
+	if c.err != nil {
+		s.LastError = c.err.Error()
+	}
+	c.errMu.Unlock()
+	if u, ok := c.Conn.(*udpConn); ok {
+		s.ReceiveBufferBytes = u.receiveBufferBytes
+		s.Route = u.route
+		if s.Route == "" {
+			s.Route = directRoute(u.addr.IP)
+		}
+	}
+	c.statsMu.Lock()
+	a := c.mediaAcks
+	c.statsMu.Unlock()
+	if a != nil {
+		a.mu.Lock()
+		s.ACKDatagrams = a.datagrams
+		s.ACKEntries = a.entries
+		s.ACKPending = len(a.seqs)
+		s.ACKMaxDelayMS = a.maxDelay.Milliseconds()
+		a.mu.Unlock()
+	}
+	now := time.Now()
+	c.channelsMu.RLock()
+	defer c.channelsMu.RUnlock()
+	for ch, v := range c.channels {
+		if v == nil {
+			continue
+		}
+		v.mu.Lock()
+		var channelError string
+		if v.err != nil {
+			channelError = v.err.Error()
+		}
+		s.Channels[ch] = &ChannelStats{
+			InOrder: v.statInOrder, Duplicates: v.statDup, Ahead: v.statAhead, Full: v.statFull, ACKs: v.statAcks, MaxGap: v.statMaxGap, Buffered: len(v.pushBuf), ReorderBytes: v.reorderBytes, PendingFrameBytes: len(v.waitData), QueuedBytes: v.queuedBytes, CompleteFrames: v.frames, DroppedMediaFrames: v.dropped, GapAgeMS: ageMS(now, v.gapSince), OrderedPayloadAgeMS: ageMS(now, v.lastPayload), Closed: v.closed, Error: channelError,
+		}
+		v.mu.Unlock()
+	}
+	return s
+}
+
+// RDTChannel is an opt-in CH1 byte-frame transport. It does not discover
+// cameras, send commands or assert model capabilities. Higher layers must
+// verify the model's framing, correlate responses and validate end markers.
+// One owner per CS2 session prevents canceled replies entering a new request.
+// ReadFrame has a 10s idle bound; WriteFrame has a 30s total bound. Caller
+// deadlines may be earlier. Canceling either operation retires CH1 permanently.
+type RDTChannel struct {
+	conn      *Conn
+	channel   *dataChannel
+	ctx       context.Context
+	cancel    context.CancelFunc
+	writeGate chan struct{}
+	seq       uint16
+}
+
+func (c *Conn) OpenRDT(ctx context.Context, ch byte) (*RDTChannel, error) {
+	c.initialize()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if ch != 1 {
+		return nil, errors.New("cs2: only RDT channel 1 is supported")
+	}
+	c.rdtMu.Lock()
+	defer c.rdtMu.Unlock()
+	if c.rdt != nil {
+		return nil, ErrRDTUsed
+	}
+	select {
+	case <-c.done:
+		return nil, c.Error()
+	default:
+	}
+	rctx, cancel := context.WithCancel(ctx)
+	// One recovered hole may drain the entire 250-datagram reorder window
+	// while holding the channel lock. The reader cannot drain its completed
+	// frames until that lock is released. Sixteen slots overflowed on real
+	// 2-KiB SDK file chunks; 256 admits a full normal reorder burst while the
+	// existing 16-MiB aggregate byte bound still limits slow consumers.
+	r := &RDTChannel{conn: c, channel: newDataChannel(250, 256), ctx: rctx, cancel: cancel, writeGate: make(chan struct{}, 1)}
+	c.channelsMu.Lock()
+	c.channels[1] = r.channel
+	c.channelsMu.Unlock()
+	c.rdt = r
+	go func() {
+		select {
+		case <-rctx.Done():
+			r.channel.finish(rctx.Err())
+		case <-c.done:
+			r.channel.finish(c.Error())
+		}
+	}()
+	return r, nil
+}
+
+func (r *RDTChannel) Close() error {
+	r.cancel()
+	r.channel.finish(context.Canceled)
+	// A canceled socket write is interrupted through its operation context;
+	// wait for that writer to leave before handing ownership back to callers.
+	r.writeGate <- struct{}{}
+	<-r.writeGate
+	return nil
+}
+func (r *RDTChannel) ReadFrame(ctx context.Context) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := r.terminalError(); err != nil {
+		return nil, err
+	}
+	data, err := r.channel.popContext(ctx, r.ctx.Done())
+	if err != nil && ctx.Err() != nil {
+		r.channel.finish(ctx.Err())
+		r.Close()
+		return nil, ctx.Err()
+	}
+	if terminal := r.terminalError(); terminal != nil {
+		return nil, terminal
+	}
+	return data, err
+}
+
+func (r *RDTChannel) terminalError() error {
+	r.channel.mu.Lock()
+	err := r.channel.err
+	r.channel.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	return r.ctx.Err()
+}
+
+func (r *RDTChannel) WriteFrame(ctx context.Context, frame []byte) (err error) {
+	op, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	stop := context.AfterFunc(r.ctx, cancel)
+	defer stop()
+	ctx = op
+	if len(frame) == 0 || len(frame) > maxFrameSize {
+		return ErrFrameSize
+	}
+	if err = r.terminalError(); err != nil {
+		return err
+	}
+	select {
+	case r.writeGate <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-r.ctx.Done():
+		return r.ctx.Err()
+	case <-r.conn.done:
+		return r.conn.Error()
+	}
+	defer func() {
+		if err != nil {
+			r.channel.finish(err)
+			r.cancel()
+		}
+		<-r.writeGate
+	}()
+	// Do not reuse this channel after an interrupted multi-datagram write.
+	data := binary.BigEndian.AppendUint32(nil, uint32(len(frame)))
+	data = append(data, frame...)
+	for len(data) > 0 {
+		if err = ctx.Err(); err != nil {
+			return err
+		}
+		n := min(len(data), 1192)
+		seq := r.seq
+		r.seq++
+		req := make([]byte, 8+n)
+		req[0], req[1], req[4], req[5] = magic, msgDrw, magicDrw, 1
+		binary.BigEndian.PutUint16(req[2:4], uint16(n+4))
+		binary.BigEndian.PutUint16(req[6:8], seq)
+		copy(req[8:], data[:n])
+		if err = r.writeChunk(ctx, seq, req); err != nil {
+			return err
+		}
+		data = data[n:]
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return r.terminalError()
+}
+
+func (r *RDTChannel) writeChunk(ctx context.Context, seq uint16, req []byte) error {
+	if r.conn.isTCP {
+		_, err := r.conn.write(ctx, req)
+		return err
+	}
+	ack := &commandAck{seq: seq, done: make(chan struct{})}
+	r.conn.rdtAck.Store(ack)
+	defer r.conn.rdtAck.CompareAndSwap(ack, nil)
+	for attempt := 0; attempt < 5; attempt++ {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-r.ctx.Done():
+			return r.ctx.Err()
+		case <-r.conn.done:
+			return r.conn.Error()
+		default:
+		}
+		if _, err := r.conn.write(ctx, req); err != nil {
+			return err
+		}
+		timer := time.NewTimer(time.Second)
+		select {
+		case <-ack.done:
+			timer.Stop()
+			return nil
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-r.ctx.Done():
+			timer.Stop()
+			return r.ctx.Err()
+		case <-r.conn.done:
+			timer.Stop()
+			return r.conn.Error()
+		case <-timer.C:
+		}
+	}
+	return errors.New("cs2: RDT chunk acknowledgement timed out")
+}
+
+func (c *Conn) acknowledgeRDT(b []byte) {
+	acknowledgeChannel(b, 1, c.rdtAck.Load())
+}
+
+func acknowledgeChannel(b []byte, ch byte, ack *commandAck) {
+	if ack == nil || len(b) < 10 || b[0] != magic || b[1] != msgDrwAck || b[4] != magicDrw || b[5] != ch || int(binary.BigEndian.Uint16(b[2:4])) != len(b)-4 {
+		return
+	}
+	count := int(binary.BigEndian.Uint16(b[6:8]))
+	if count == 0 || 8+2*count != len(b) {
+		return
+	}
+	for i := 0; i < count; i++ {
+		if binary.BigEndian.Uint16(b[8+2*i:]) == ack.seq {
+			ack.once.Do(func() { close(ack.done) })
+			return
 		}
 	}
 }

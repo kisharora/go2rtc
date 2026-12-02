@@ -1,6 +1,8 @@
 package rtsp
 
 import (
+	"github.com/AlexxIT/go2rtc/pkg/tcp"
+	"net/url"
 	"testing"
 
 	"github.com/AlexxIT/go2rtc/pkg/core"
@@ -272,4 +274,25 @@ a=appversion:1.0
 	assert.Nil(t, err)
 	assert.Len(t, medias, 2)
 	assert.Equal(t, core.CodecPCML, medias[1].Codecs[0].Name)
+}
+
+func TestSetupTrackIDWithRetainedDescribeQuery(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want int
+	}{
+		{"rtsp://localhost/cam1/trackID=0?audio=", 0},
+		{"rtsp://localhost/cam1/trackID=1?token=42", 1},
+		{"rtsp://localhost/cam1?audio=&trackID=0", 0},
+		{"rtsp://localhost/cam1/trackID=0", 0},
+		{"rtsp://localhost/cam1?trackID=2", 2},
+		{"rtsp://localhost/cam1?audio=", -1},
+		{"rtsp://localhost/cam1/trackID=-1?audio=", -1},
+	} {
+		t.Run(tc.raw, func(t *testing.T) {
+			u, err := url.Parse(tc.raw)
+			assert.NoError(t, err)
+			assert.Equal(t, tc.want, reqTrackID(&tcp.Request{URL: u}))
+		})
+	}
 }

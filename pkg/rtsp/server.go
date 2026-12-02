@@ -220,15 +220,14 @@ func (c *Conn) Accept() error {
 }
 
 func reqTrackID(req *tcp.Request) int {
-	var s string
-	if req.URL.RawQuery != "" {
-		s = req.URL.RawQuery
-	} else {
-		s = req.URL.Path
-	}
-	if i := strings.LastIndexByte(s, '='); i > 0 {
-		if i, err := strconv.Atoi(s[i+1:]); err == nil {
-			return i
+	// Some clients retain the DESCRIBE query (for example ?audio=) when
+	// appending SDP's trackID path. That query selects the offered media; it
+	// must not hide the actual SETUP track identifier in the path.
+	for _, s := range []string{req.URL.Path, req.URL.RawQuery} {
+		if i := strings.LastIndexByte(s, '='); i > 0 {
+			if i, err := strconv.Atoi(s[i+1:]); err == nil && i >= 0 {
+				return i
+			}
 		}
 	}
 	return -1

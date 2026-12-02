@@ -20,11 +20,21 @@ type Producer struct {
 	tag    string
 	opened time.Time
 	// Packets probe() read from the first keyframe on, sent before live ones.
-	pending []*Packet
+	pending         []*Packet
+	video           videoProgress
+	stopping        atomic.Bool
+	sourceAudioPTS  bool
+	audioGapSilence bool
+	audioClock      audioRTPClock
 }
 
-// A session whose video stops this long (even with audio flowing) ends.
+// Freshness and recovery are different: a recovering peer is still unhealthy.
 const videoStall = 6 * time.Second
+
+// The exclusive Xiaomi Home reference kept one peer through a 9.420s video
+// arrival gap. Closing at 6s (or 8s without media) interrupted that recovery.
+// Match the existing socket and Android recovery budget; keep it bounded.
+const sourceRecoveryTimeout = 12 * time.Second
 
 func sessionTag(rawURL string) string {
 	u, err := url.Parse(rawURL)
@@ -46,6 +56,34 @@ func slog(tag, msg string) {
 func Dial(rawURL string) (core.Producer, error) {
 	start := time.Now()
 	tag := sessionTag(rawURL)
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return nil, err
+	}
+	// Audio follows the camera's own clock by default: Billing advances its
+	// timestamps 80-160ms while sending 40ms of samples, and counting samples
+	// made players run ahead of live and underrun. Missing samples become
+	// bounded silence. audio_clock=samples / audio_gap=none restore the old way.
+	audioClockMode := parsed.Query().Get("audio_clock")
+	if audioClockMode == "" {
+		audioClockMode = "source"
+	}
+	if audioClockMode != "samples" && audioClockMode != "source" {
+		return nil, fmt.Errorf("miss: audio_clock must be samples or source")
+	}
+	audioGapMode := parsed.Query().Get("audio_gap")
+	if audioGapMode == "" && audioClockMode == "source" {
+		audioGapMode = "silence"
+	}
+	if audioGapMode == "none" {
+		audioGapMode = ""
+	}
+	if audioGapMode != "" && audioGapMode != "silence" {
+		return nil, fmt.Errorf("miss: audio_gap must be silence or none")
+	}
+	if audioGapMode != "" && audioClockMode != "source" {
+		return nil, fmt.Errorf("miss: audio_gap requires audio_clock=source")
+	}
 	client, err := NewClient(rawURL)
 	if err != nil {
 		slog(tag, fmt.Sprintf("connect failed after %dms: %v", time.Since(start).Milliseconds(), err))
@@ -86,6 +124,9 @@ func Dial(rawURL string) (core.Producer, error) {
 			slog(tag, fmt.Sprintf("upgrade to hd after %dms", time.Since(start).Milliseconds()))
 		}
 	}
+	if client.Local.Attempted {
+		slog(tag, fmt.Sprintf("local-first outcome=%s elapsed_ms=%d", client.Local.Outcome, client.Local.ElapsedMs))
+	}
 	slog(tag, fmt.Sprintf("open in %dms via %s (transport %dms, login %dms, connected %dms, media started %dms)",
 		time.Since(start).Milliseconds(), client.Protocol(), client.DialMs, client.LoginMs, connected, started))
 
@@ -99,10 +140,12 @@ func Dial(rawURL string) (core.Producer, error) {
 			Medias:     medias,
 			Transport:  client,
 		},
-		client:  client,
-		pending: pending,
-		tag:     tag,
-		opened:  time.Now(),
+		client:          client,
+		pending:         pending,
+		tag:             tag,
+		opened:          time.Now(),
+		sourceAudioPTS:  audioClockMode == "source",
+		audioGapSilence: audioGapMode == "silence",
 	}, nil
 }
 
@@ -118,9 +161,9 @@ func probe(client *Client, audio bool, tag string, start time.Time) ([]*core.Med
 		pkt, err := client.ReadPacket()
 		if err != nil {
 			if vcodec != nil {
-				err = fmt.Errorf("no audio")
+				err = fmt.Errorf("no audio: %w", err)
 			} else if acodec != nil {
-				err = fmt.Errorf("no video")
+				err = fmt.Errorf("no video: %w", err)
 			}
 			return nil, nil, fmt.Errorf("xiaomi: probe: %w", err)
 		}
@@ -210,13 +253,15 @@ func (p *Producer) Start() (err error) {
 	// including video-only stalls where the UDP reader itself is still alive.
 	defer func() { _ = p.client.Close() }()
 	var audioTS uint32
-	lastVideo := time.Now()
+	videoOpened := time.Now()
 	// mediaWatch: the read deadline sits on the UDP socket, and CS2 keepalive
 	// packets keep refreshing it. Billing stopped sending media but kept
 	// answering keepalives; ReadPacket then waited forever and every viewer
-	// hung. Close the session when no media packet arrives for 8 s.
+	// hung. Bound recovery independently of the shorter freshness threshold.
 	var lastPkt atomic.Int64
 	lastPkt.Store(time.Now().UnixNano())
+	var exitReason atomic.Value
+	exitReason.Store("media_read_ended")
 	done := make(chan struct{})
 	defer close(done)
 	go func() {
@@ -227,8 +272,9 @@ func (p *Producer) Start() (err error) {
 			case <-done:
 				return
 			case <-t.C:
-				if time.Since(time.Unix(0, lastPkt.Load())) > 8*time.Second {
-					slog(p.tag, "no media for 8s (keepalives only): closing")
+				if reason := p.sourceStallReason(videoOpened, time.Unix(0, lastPkt.Load()), time.Now()); reason != "" {
+					exitReason.Store(reason)
+					slog(p.tag, fmt.Sprintf("%s recovery_budget_ms=%d: closing", reason, sourceRecoveryTimeout.Milliseconds()))
 					_ = p.client.Close()
 					return
 				}
@@ -236,6 +282,11 @@ func (p *Producer) Start() (err error) {
 		}
 	}()
 	defer func() {
+		reason := exitReason.Load().(string)
+		if reason == "media_read_ended" && p.stopping.Load() {
+			reason = "owner_stop"
+		}
+		slog(p.tag, "source_exit "+p.sourceExitEvidence(reason, time.Unix(0, lastPkt.Load()), time.Now()))
 		slog(p.tag, fmt.Sprintf("ended after %s, %d KB: %v",
 			time.Since(p.opened).Round(time.Second), p.Recv/1024, err))
 	}()
@@ -248,18 +299,24 @@ func (p *Producer) Start() (err error) {
 		if len(pending) > 0 {
 			pkt, pending = pending[0], pending[1:]
 		} else {
-			_ = p.client.SetDeadline(time.Now().Add(5 * time.Second))
+			// 12 s: a Wi-Fi or shop-line hiccup (2-10 s, 10-01) keeps this
+			// session; the camera resumes on it when the network returns
+			// (pings every second hold the NAT mapping). At 5 s every hiccup
+			// cost a full reconnect of 8-14 s on top.
+			_ = p.client.SetDeadline(time.Now().Add(sourceRecoveryTimeout))
 			pkt, err = p.client.ReadPacket()
 			if err != nil {
 				return err
 			}
 		}
-		lastPkt.Store(time.Now().UnixNano())
+		now := time.Now()
+		if reason := p.sourceStallReason(videoOpened, time.Unix(0, lastPkt.Load()), now); reason != "" {
+			exitReason.Store(reason)
+			return fmt.Errorf("miss: %s exceeded %s recovery budget", reason, sourceRecoveryTimeout)
+		}
+		lastPkt.Store(now.UnixNano())
 		if pkt.CodecID == codecH264 || pkt.CodecID == codecH265 {
-			lastVideo = time.Now()
-
-		} else if time.Since(lastVideo) > videoStall {
-			return fmt.Errorf("video stopped %s ago while audio still flows", time.Since(lastVideo).Round(time.Second))
+			p.video.observe(pkt.Timestamp, now)
 		}
 
 		p.Recv += len(pkt.Payload)
@@ -284,16 +341,34 @@ func (p *Producer) Start() (err error) {
 			}
 		case codecPCMA:
 			name = core.CodecPCMA
-			pkt2 = &core.Packet{
-				Header: rtp.Header{
-					Version:        2,
-					Marker:         true,
-					SequenceNumber: uint16(pkt.Sequence),
-					Timestamp:      audioTS,
-				},
-				Payload: pkt.Payload,
+			packets, gap, clockErr := p.audioClock.pcmaPackets(pkt, p.sourceAudioPTS, p.audioGapSilence)
+			if clockErr != nil {
+				exitReason.Store("source_audio_clock_discontinuity")
+				return clockErr
 			}
-			audioTS += uint32(len(pkt.Payload))
+			if len(packets) == 0 {
+				state := p.audioClock.snapshot()
+				if state.DroppedOverlapPackets <= 8 || state.DroppedOverlapPackets%50 == 0 {
+					slog(p.tag, fmt.Sprintf("audio_overlap_packet_dropped frame=%d total=%d video_continues=true", pkt.Sequence, state.DroppedOverlapPackets))
+				}
+				continue
+			}
+			if gap > 0 {
+				state := p.audioClock.snapshot()
+				if state.Gaps <= 8 || state.Gaps%50 == 0 {
+					slog(p.tag, fmt.Sprintf("audio_source_gap frame=%d samples=%d rate=%d total_gaps=%d missing_samples=%d concealed_samples=%d",
+						pkt.Sequence, gap, pkt.SampleRate(), state.Gaps, state.MissingSamples, state.ConcealedSamples))
+				}
+			}
+			for _, recv := range p.Receivers {
+				if recv.Codec.Name == name {
+					for _, audioPacket := range packets {
+						recv.WriteRTP(audioPacket)
+					}
+					break
+				}
+			}
+			continue
 		case codecOPUS:
 			name = core.CodecOpus
 			pkt2 = &core.Packet{
@@ -370,6 +445,7 @@ func (g *gopCache) write(recv *core.Receiver, pkt *core.Packet, keyframe bool) {
 }
 
 func (p *Producer) Stop() error {
+	p.stopping.Store(true)
 	// Xiaomi Home closes a CS2 session with F0; it does not send a separate
 	// video-stop command. Some cameras apply that command to their encoder,
 	// interrupting the HD session when a parallel SD preview is released.

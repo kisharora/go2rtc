@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/AlexxIT/go2rtc/pkg/tutk"
@@ -52,27 +54,79 @@ func NewClient(rawURL string) (*Client, error) {
 
 	model := query.Get("model")
 
+	// All aliases of one camera share native ownership. An unmeasured second
+	// SD/HD peer is unsafe on older models such as ipc019. go2rtc still shares
+	// each existing producer with any number of downstream consumers, and an
+	// ffmpeg derivative of that producer never creates another MISS client.
+	release, err := cameraSessions.acquire(physicalCameraKey(u))
+	if err != nil {
+		return nil, err
+	}
+	owned := false
+	defer func() {
+		if !owned {
+			release()
+		}
+	}()
+
 	// 2. Check if this vendor supported.
 	dialStart := time.Now()
 	var conn Conn
+	var local LocalAttempt
+	authenticated := false
+	var localLoginMs int64
 	switch s := query.Get("vendor"); s {
 	case "cs2":
-		// If a p2p_id is present, the camera only reachable via the
-		// Mi-Cloud relay (typical for MJA1-secure-element cameras such
-		// as the c302n). Otherwise fall back to the direct LAN handshake.
+		options, optionErr := cs2TransportOptions(query)
+		if optionErr != nil {
+			return nil, optionErr
+		}
+		// Cloud-assisted discovery may choose a public direct peer or relay.
+		// A configured LAN attempt is sequential, bounded and opt-in.
 		if p2pID := query.Get("p2p_id"); p2pID != "" {
+			lan, budget, profileErr := localFirstProfile(query)
+			if profileErr != nil {
+				return nil, profileErr
+			}
+			if budget > 0 && !options.RelayOnly {
+				conn, local, err = attemptLocal(lan, budget,
+					func(host string, deadline time.Time) (Conn, error) {
+						c, e := cs2.DialUntil(host, "udp", options, deadline)
+						if e != nil {
+							return nil, e
+						}
+						return c, nil
+					},
+					func(c Conn, deadline time.Time) error {
+						start := time.Now()
+						e := loginUntil(c, query.Get("client_public"), query.Get("sign"), deadline)
+						localLoginMs = time.Since(start).Milliseconds()
+						return e
+					})
+				// Log before fallback so a later cloud failure cannot hide the
+				// bounded local outcome. No host, device ID or auth data is logged.
+				fmt.Printf("[miss] local-first outcome=%s elapsed_ms=%d\n", local.Outcome, local.ElapsedMs)
+				if err == nil {
+					authenticated = true
+					break
+				}
+				var closeFailure localCloseError
+				if errors.As(err, &closeFailure) {
+					return nil, err
+				}
+			}
 			// One connection attempt, relays in turn (never in parallel).
 			hosts := []string{u.Host}
 			if alt := query.Get("relay_alt"); alt != "" {
 				hosts = append(hosts, strings.Split(alt, ",")...)
 			}
 			for _, host := range hosts {
-				if conn, err = cs2.DialCloud(p2pID, host); err == nil {
+				if conn, err = cs2.DialCloudWithOptions(p2pID, host, options); err == nil {
 					break
 				}
 			}
 		} else {
-			conn, err = cs2.Dial(u.Host, query.Get("transport"))
+			conn, err = cs2.DialWithOptions(u.Host, query.Get("transport"), options)
 		}
 	case "tutk":
 		conn, err = tutk.Dial(u.Host, query.Get("uid"), "Miss", "client")
@@ -85,22 +139,81 @@ func NewClient(rawURL string) (*Client, error) {
 	}
 
 	dialMs := time.Since(dialStart).Milliseconds()
-	err = login(conn, query.Get("client_public"), query.Get("sign"))
-	if err != nil {
-		_ = conn.Close()
-		return nil, err
+	loginMs := localLoginMs
+	if authenticated {
+		dialMs -= localLoginMs
+	} else {
+		err = login(conn, query.Get("client_public"), query.Get("sign"))
+		loginMs = time.Since(dialStart).Milliseconds() - dialMs
+		if err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
 	}
+	owned = true
+	return &Client{Conn: conn, key: key, model: model, releaseNative: release,
+		DialMs: dialMs, LoginMs: loginMs, Local: local}, nil
+}
 
-	return &Client{Conn: conn, key: key, model: model,
-		DialMs: dialMs, LoginMs: time.Since(dialStart).Milliseconds() - dialMs}, nil
+// Explicit per-camera profiles allow controlled physical A/B tests without
+// changing other camera sessions or treating one model's result as universal.
+func cs2TransportOptions(query url.Values) (cs2.TransportOptions, error) {
+	var options cs2.TransportOptions
+	if value := query.Get("cs2_cloud_source_ip"); value != "" {
+		ip := net.ParseIP(value)
+		if ip == nil || ip.To4() == nil || (!ip.IsGlobalUnicast() && !ip.IsLoopback()) {
+			return options, errors.New("miss: cs2_cloud_source_ip must be a local unicast IPv4 address")
+		}
+		options.CloudSourceIP = ip.To4()
+	}
+	switch query.Get("cs2_route") {
+	case "", "auto":
+	case "relay":
+		options.RelayOnly = true
+	default:
+		return options, errors.New("miss: cs2_route must be auto or relay")
+	}
+	if value := query.Get("ack_ms"); value != "" {
+		ms, err := strconv.Atoi(value)
+		if err != nil || ms != 5 && ms != 10 && ms != 20 {
+			return options, errors.New("miss: ack_ms must be 5, 10 or 20")
+		}
+		options.ACKInterval = time.Duration(ms) * time.Millisecond
+	}
+	if value := query.Get("gap_ms"); value != "" {
+		ms, err := strconv.Atoi(value)
+		if err != nil || ms < 100 || ms > 15000 {
+			return options, errors.New("miss: gap_ms must be between 100 and 15000")
+		}
+		options.GapTimeout = time.Duration(ms) * time.Millisecond
+	}
+	return options, nil
 }
 
 type Client struct {
+	historyMu          sync.Mutex
+	history            *HistoryTransfer
+	historyClips       []HistoryClip
+	historyCatalogueAt time.Time
 	Conn
 	key   []byte
 	model string
 	// Connect timing for the session log: transport (cs2/tutk) and login.
 	DialMs, LoginMs int64
+	Local           LocalAttempt
+	releaseNative   func()
+	closeOnce       sync.Once
+	closeErr        error
+}
+
+func (c *Client) Close() error {
+	c.closeOnce.Do(func() {
+		c.closeErr = c.Conn.Close()
+		if c.releaseNative != nil {
+			c.releaseNative()
+		}
+	})
+	return c.closeErr
 }
 
 const (
@@ -127,10 +240,13 @@ const (
 )
 
 func login(conn Conn, clientPublic, sign string) error {
+	return loginUntil(conn, clientPublic, sign, time.Now().Add(8*time.Second))
+}
+func loginUntil(conn Conn, clientPublic, sign string, deadline time.Time) error {
 	// cloudHandshake clears its socket deadline. Without an auth deadline,
 	// ReadCommand can wait forever while the stream's reconnect mutex is held,
 	// preventing every subsequent viewer from opening that camera.
-	if err := conn.SetDeadline(time.Now().Add(8 * time.Second)); err != nil {
+	if err := conn.SetDeadline(deadline); err != nil {
 		return fmt.Errorf("miss: auth deadline: %w", err)
 	}
 	defer func() { _ = conn.SetDeadline(time.Time{}) }()

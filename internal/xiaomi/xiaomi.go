@@ -5,8 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -50,6 +53,9 @@ func Init() {
 
 	api.HandleFunc("api/xiaomi", apiXiaomi)
 	api.HandleFunc("api/xiaomi/ctl", apiXiaomiCtl)
+	api.HandleFunc("api/xiaomi/history", apiXiaomiHistory)
+	api.HandleFunc("api/xiaomi/history/probe", apiXiaomiHistoryProbe)
+	api.HandleFunc("api/xiaomi/topology", apiXiaomiTopology)
 
 	// Learn every camera flip setting ahead of time (and every 6 h), so the
 	// first move is one command, not a lookup plus a command.
@@ -102,7 +108,26 @@ func cloudRequest(userID, region, apiURL, params string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return cloud.Request(GetBaseURL(region), apiURL, params, nil)
+	response, err := cloud.Request(GetBaseURL(region), apiURL, params, nil)
+	var networkError net.Error
+	if err != nil && errors.As(err, &networkError) {
+		if retireCloud(userID, cloud) {
+			log.Warn().Msg("[xiaomi] cloud transport failed; cached client retired for next request")
+		}
+	}
+	return response, err
+}
+
+// Compare ownership: an old failed request cannot evict a newer healthy login.
+func retireCloud(userID string, failed *xiaomi.Cloud) bool {
+	cloudsMu.Lock()
+	retired := clouds[userID] == failed
+	if retired {
+		delete(clouds, userID)
+	}
+	cloudsMu.Unlock()
+	failed.Close()
+	return retired
 }
 
 func cloudUserRequest(user *url.Userinfo, apiURL, params string) ([]byte, error) {
@@ -183,6 +208,14 @@ func getMissURL(url *url.URL) (string, error) {
 	}
 
 	query := url.Query()
+	if value := query.Get("local_first_ms"); value != "" {
+		ms, e := strconv.Atoi(value)
+		ip, ipErr := netip.ParseAddr(url.Hostname())
+		if e != nil || ms < 100 || ms > 2000 || ipErr != nil || !ip.Is4() || !ip.IsPrivate() {
+			return "", errors.New("xiaomi: local-first requires 100..2000ms and a private IPv4 source host")
+		}
+		query.Set("lan_host", ip.String())
+	}
 	params := fmt.Sprintf(
 		`{"app_pubkey":"%x","did":"%s","support_vendors":"TUTK_CS2_MTP"}`,
 		clientPublic, query.Get("did"),
@@ -222,11 +255,9 @@ func getMissURL(url *url.URL) (string, error) {
 		query.Set("uid", v.Vendor.Params.UID)
 	}
 
-	// cs2 cloud-relay mode: cameras of the MJA1-secure-element generation
-	// (e.g. xiaomi.camera.c302n) cannot be reached on the LAN port — they
-	// only stream via the Mi-Cloud relay. Pass the p2p_id through and
-	// redirect the host to the relay; the miss client picks this up and
-	// runs the cloud handshake.
+	// Keep the source LAN address only for an explicitly bounded LAN probe.
+	// Cloud-assisted CS2 remains the fallback; it may negotiate a public direct
+	// path or a relay depending on the camera/network, rather than only relay.
 	if v.Vendor.ID == 4 && v.Vendor.Params.UID != "" {
 		query.Set("p2p_id", v.Vendor.Params.UID)
 		if relay := query.Get("relay"); relay != "" {

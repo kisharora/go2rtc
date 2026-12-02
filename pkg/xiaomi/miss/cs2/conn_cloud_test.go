@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"net"
 	"testing"
 	"time"
@@ -102,8 +103,8 @@ func TestRegisterCloudSessionFailureClosesSocket(t *testing.T) {
 }
 
 func TestCloudHandshakeWaitsForUDPReady(t *testing.T) {
-	// A separate loopback address avoids the service's real outbound sockets.
-	relay, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 55), Port: 32100})
+	// Use the portable loopback address; macOS does not bind arbitrary 127/8 aliases.
+	relay, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 32100})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,7 +127,7 @@ func TestCloudHandshakeWaitsForUDPReady(t *testing.T) {
 				info := make([]byte, 20)
 				info[0], info[1], info[3], info[5] = magic, msgNatPunch, 16, 2
 				binary.LittleEndian.PutUint16(info[6:8], 32100)
-				copy(info[8:12], []byte{55, 0, 0, 127})
+				copy(info[8:12], []byte{1, 0, 0, 127})
 				relay.WriteToUDP(info, from)
 			}
 			if buf[1] == 0x67 && !sentTCP {
@@ -144,7 +145,7 @@ func TestCloudHandshakeWaitsForUDPReady(t *testing.T) {
 	}
 	result := make(chan dialResult, 1)
 	go func() {
-		conn, err := cloudHandshake("ABCDEF-123456-GHIJK", "127.0.0.55")
+		conn, err := cloudHandshake("ABCDEF-123456-GHIJK", "127.0.0.1")
 		result <- dialResult{conn, err}
 	}()
 	var client *net.UDPAddr
@@ -172,5 +173,95 @@ func TestCloudHandshakeWaitsForUDPReady(t *testing.T) {
 		r.conn.Close()
 	case <-time.After(time.Second):
 		t.Fatal("UDP-ready did not complete the handshake promptly")
+	}
+}
+
+func TestLegacyDirectPunchUsesActualResponderAfterPhaseC(t *testing.T) {
+	relay, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 32100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer relay.Close()
+	advertised, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer advertised.Close()
+	actual, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer actual.Close()
+	go func() {
+		b := make([]byte, 1500)
+		for {
+			n, from, err := relay.ReadFromUDP(b)
+			if err != nil {
+				return
+			}
+			if n >= 4 && b[1] == msgCloudConnect {
+				info := make([]byte, 20)
+				info[0], info[1], info[3], info[5] = magic, msgNatPunch, 16, 2
+				binary.LittleEndian.PutUint16(info[6:8], uint16(advertised.LocalAddr().(*net.UDPAddr).Port))
+				copy(info[8:12], []byte{1, 0, 0, 127})
+				relay.WriteToUDP(info, from)
+			}
+		}
+	}()
+	cameraDone := make(chan error, 1)
+	go func() {
+		advertised.SetReadDeadline(time.Now().Add(5 * time.Second))
+		b := make([]byte, 1500)
+		n, from, err := advertised.ReadFromUDP(b)
+		if err != nil {
+			cameraDone <- err
+			return
+		}
+		if n < 4 || b[1] != msgCloudAuth {
+			cameraDone <- fmt.Errorf("phase D did not send auth")
+			return
+		}
+		actual.WriteToUDP([]byte{magic, msgPunchPkt, 0, 0}, from)
+		actual.SetReadDeadline(time.Now().Add(time.Second))
+		n, _, err = actual.ReadFromUDP(b)
+		if err != nil {
+			cameraDone <- err
+			return
+		}
+		if n < 4 || b[1] != msgPunchPkt {
+			cameraDone <- fmt.Errorf("punch echoed to wrong responder")
+			return
+		}
+		n, _, err = actual.ReadFromUDP(b)
+		if err != nil {
+			cameraDone <- err
+			return
+		}
+		if n < 4 || b[1] != msgP2PRdyUDP {
+			cameraDone <- fmt.Errorf("ready sent to wrong responder")
+			return
+		}
+		actual.WriteToUDP([]byte{magic, msgP2PRdyUDP, 0, 0}, from)
+		cameraDone <- nil
+	}()
+	conn, err := cloudHandshake("ABCDEF-123456-GHIJK", "127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := <-cameraDone; err != nil {
+		t.Fatal(err)
+	}
+	if conn.RemoteAddr().String() != actual.LocalAddr().String() {
+		t.Fatalf("actual peer=%s wanted=%s advertised=%s", conn.RemoteAddr(), actual.LocalAddr(), advertised.LocalAddr())
+	}
+	if _, err := conn.Write([]byte{magic, msgPing, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	actual.SetReadDeadline(time.Now().Add(time.Second))
+	b := make([]byte, 32)
+	n, _, err := actual.ReadFromUDP(b)
+	if err != nil || !bytes.Equal(b[:n], []byte{magic, msgPing, 0, 0}) {
+		t.Fatalf("post-handshake actual peer write=%x/%v", b[:n], err)
 	}
 }
