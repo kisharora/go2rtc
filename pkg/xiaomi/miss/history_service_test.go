@@ -84,3 +84,14 @@ func TestHistoryProfileCannotSpreadAcrossModelsOrFirmware(t *testing.T) {
 		t.Fatal("ambiguous duplicate identity accepted")
 	}
 }
+
+func TestHistoryWithHistoryReturnsChannelResetWhenEnded(t *testing.T) {
+	c := &Client{model: "chuangmi.camera.021a04", history: &HistoryTransfer{ended: true}}
+	err := c.withHistory(context.Background(), "4.3.4_0407", "", func(*HistoryTransfer) error {
+		t.Fatal("ended transfer should not execute callback")
+		return nil
+	})
+	if !errors.Is(err, ErrHistoryChannelReset) {
+		t.Fatalf("err = %v, want ErrHistoryChannelReset", err)
+	}
+}

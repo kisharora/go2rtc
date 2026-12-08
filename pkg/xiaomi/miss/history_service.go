@@ -67,6 +67,9 @@ func (c *Client) withHistory(ctx context.Context, firmware string, probeModel st
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if c.history != nil && c.history.isEnded() {
+		return ErrHistoryChannelReset
+	}
 	if c.history == nil {
 		conn, ok := c.Conn.(*cs2.Conn)
 		if !ok {

@@ -77,3 +77,45 @@ func TestVerifiedCapabilitiesAreSharedAndDoNotOpenMedia(t *testing.T) {
 		t.Fatalf("capabilities=%s err=%v", w.Body.String(), e)
 	}
 }
+
+type stubRotateProducer struct {
+	core.Connection
+	stopped bool
+}
+
+func (p *stubRotateProducer) Start() error { return nil }
+func (p *stubRotateProducer) Stop() error  { p.stopped = true; return nil }
+
+func TestStreamRotateConnHandlesStoppedConnInHistoryFlow(t *testing.T) {
+	streams.HandleFunc("xrot", func(string) (core.Producer, error) {
+		codec := &core.Codec{Name: core.CodecH264, PayloadType: 96, ClockRate: 90000}
+		media := &core.Media{Kind: core.KindVideo, Direction: core.DirectionRecvonly, Codecs: []*core.Codec{codec}}
+		return &stubRotateProducer{
+			Connection: core.Connection{ID: core.NewID(), FormatName: "xrot", Medias: []*core.Media{media}, Receivers: []*core.Receiver{core.NewReceiver(media, codec)}},
+		}, nil
+	})
+	s, err := streams.New("history-rotate-fixture", "xrot://rot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer streams.Delete("history-rotate-fixture")
+	pin := newHistoryPin()
+	if err := s.AddConsumer(pin); err != nil {
+		t.Fatal(err)
+	}
+	defer s.RemoveConsumer(pin)
+	conns := s.LiveConns()
+	if len(conns) != 1 {
+		t.Fatalf("conns=%d", len(conns))
+	}
+	first := conns[0].(*stubRotateProducer)
+	if err := s.RotateConn(first); err != nil {
+		t.Fatal(err)
+	}
+	if !first.stopped {
+		t.Fatal("RotateConn did not stop previous producer")
+	}
+	if after := s.LiveConns(); len(after) != 1 || after[0] == first {
+		t.Fatalf("expected replaced producer after RotateConn, got %v", after)
+	}
+}

@@ -19,6 +19,8 @@ type videoProgress struct {
 	seen       bool
 	pts        uint64
 	advancedAt time.Time
+	resetCount int
+	resetPTS   uint64
 }
 
 func (v *videoProgress) observe(pts uint64, at time.Time) bool {
@@ -29,12 +31,31 @@ func (v *videoProgress) observe(pts uint64, at time.Time) bool {
 		v.pts = pts
 		return false
 	}
-	if pts <= v.pts {
+	if pts > v.pts {
+		v.pts = pts
+		v.advancedAt = at
+		v.resetCount = 0
+		return true
+	}
+	if pts == v.pts {
 		return false
 	}
-	v.pts = pts
-	v.advancedAt = at
-	return true
+	// A single backward timestamp is reordered/stale; require 3 consecutive
+	// strictly-increasing frames before accepting a camera clock reset.
+	if v.resetCount == 0 || pts <= v.resetPTS {
+		v.resetCount = 1
+		v.resetPTS = pts
+		return false
+	}
+	v.resetCount++
+	v.resetPTS = pts
+	if v.resetCount >= 3 {
+		v.pts = pts
+		v.advancedAt = at
+		v.resetCount = 0
+		return true
+	}
+	return false
 }
 
 func (v *videoProgress) age(at time.Time) (int64, bool) {

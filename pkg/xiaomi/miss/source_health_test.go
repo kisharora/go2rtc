@@ -125,3 +125,30 @@ func TestCameraClockEvidencePreservesPTSAndDoesNotClaimUTC(t *testing.T) {
 		t.Fatalf("camera/host clocks conflated: %v", evidence)
 	}
 }
+
+func TestMonotonicBackwardTimestampsAdoptClockResetAfterThreeFrames(t *testing.T) {
+	var v videoProgress
+	now := time.Unix(200, 0)
+	v.observe(10000, now)
+	if !v.observe(10040, now.Add(40*time.Millisecond)) {
+		t.Fatal("initial forward PTS rejected")
+	}
+	// Single backward reordered packet must not refresh health.
+	if v.observe(50, now.Add(time.Second)) {
+		t.Fatal("single backward frame accepted as clock reset")
+	}
+	// Repeated/non-increasing backward packet must reset candidate streak and fail.
+	if v.observe(50, now.Add(1100*time.Millisecond)) {
+		t.Fatal("duplicate backward PTS accepted")
+	}
+	// Three strictly increasing backward timestamps adopt the new epoch.
+	if v.observe(90, now.Add(1200*time.Millisecond)) {
+		t.Fatal("2 monotonic frames accepted too early")
+	}
+	if !v.observe(130, now.Add(1300*time.Millisecond)) {
+		t.Fatal("3 consecutive monotonic frames failed to adopt clock reset")
+	}
+	if ev := v.timestampEvidence(); ev == nil || ev.CameraPTS != 130 {
+		t.Fatalf("expected new epoch PTS=130, got %+v", ev)
+	}
+}

@@ -5,17 +5,21 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/AlexxIT/go2rtc/pkg/core"
+	"github.com/pion/rtp"
 )
 
 type raceTestProducer struct {
 	core.Connection
+	stopped atomic.Int32
 }
 
 func (p *raceTestProducer) Start() error { return nil }
-func (p *raceTestProducer) Stop() error  { return nil }
+func (p *raceTestProducer) Stop() error  { p.stopped.Add(1); return nil }
 
 func TestStreamsConcurrentRegistryAndMarshaling(t *testing.T) {
 	HandleFunc("race", func(raw string) (core.Producer, error) {
@@ -61,4 +65,142 @@ func TestStreamsConcurrentRegistryAndMarshaling(t *testing.T) {
 		}(g)
 	}
 	wg.Wait()
+}
+
+func TestProducerDialCoalescesConcurrentCallersWithoutBlockingStatus(t *testing.T) {
+	var dials atomic.Int32
+	dialStarted := make(chan struct{})
+	releaseDial := make(chan struct{})
+	HandleFunc("coalesce", func(raw string) (core.Producer, error) {
+		if dials.Add(1) == 1 {
+			close(dialStarted)
+			<-releaseDial
+		}
+		codec := &core.Codec{Name: core.CodecH264, PayloadType: 96, ClockRate: 90000}
+		media := &core.Media{Kind: core.KindVideo, Direction: core.DirectionRecvonly, Codecs: []*core.Codec{codec}}
+		return &raceTestProducer{
+			Connection: core.Connection{
+				ID:         core.NewID(),
+				FormatName: "coalesce",
+				URL:        raw,
+				Medias:     []*core.Media{media},
+			},
+		}, nil
+	})
+	defer delete(handlers, "coalesce")
+
+	s, err := New("coalesce_cam", "coalesce://cam")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer Delete("coalesce_cam")
+
+	prod := s.producers[0]
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs <- prod.Dial()
+		}()
+	}
+
+	<-dialStarted
+	// Status serialization must return immediately without waiting on slow network dial.
+	doneMarshal := make(chan error, 1)
+	go func() {
+		_, err := json.Marshal(s)
+		doneMarshal <- err
+	}()
+	select {
+	case err := <-doneMarshal:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(250 * time.Millisecond):
+		t.Fatal("MarshalJSON blocked on in-flight Dial")
+	}
+
+	close(releaseDial)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if dials.Load() != 1 {
+		t.Fatalf("dials = %d, want 1 coalesced dial", dials.Load())
+	}
+}
+
+func TestStreamRotateConnMovesReceiversWithoutStoppingConsumers(t *testing.T) {
+	var gen atomic.Int32
+	var created []*raceTestProducer
+	var mu sync.Mutex
+	HandleFunc("rot", func(raw string) (core.Producer, error) {
+		n := gen.Add(1)
+		codec := &core.Codec{Name: core.CodecH264, PayloadType: 96, ClockRate: 90000}
+		media := &core.Media{Kind: core.KindVideo, Direction: core.DirectionRecvonly, Codecs: []*core.Codec{codec}}
+		recv := core.NewReceiver(media, codec)
+		p := &raceTestProducer{
+			Connection: core.Connection{
+				ID:         uint32(n),
+				FormatName: "rot",
+				URL:        raw,
+				Medias:     []*core.Media{media},
+				Receivers:  []*core.Receiver{recv},
+			},
+		}
+		mu.Lock()
+		created = append(created, p)
+		mu.Unlock()
+		return p, nil
+	})
+	defer delete(handlers, "rot")
+
+	s, err := New("rot_cam", "rot://cam")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer Delete("rot_cam")
+
+	prod := s.producers[0]
+	if err := prod.Dial(); err != nil {
+		t.Fatal(err)
+	}
+	oldConn := prod.snapshotConn()
+	medias := prod.GetMedias()
+	recv, err := prod.GetTrack(medias[0], medias[0].Codecs[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotPkt := make(chan uint32, 2)
+	sender := core.NewSender(medias[0], medias[0].Codecs[0])
+	sender.Handler = func(pkt *core.Packet) {
+		gotPkt <- pkt.Timestamp
+	}
+	sender.HandleRTP(recv)
+	defer sender.Close()
+
+	if err := s.RotateConn(oldConn); err != nil {
+		t.Fatal(err)
+	}
+	if created[0].stopped.Load() != 1 {
+		t.Fatalf("old conn stop count = %d, want 1", created[0].stopped.Load())
+	}
+	newConn := prod.snapshotConn()
+	if newConn == nil || newConn == oldConn {
+		t.Fatalf("expected rotated connection, got %v", newConn)
+	}
+	created[1].Receivers[0].WriteRTP(&core.Packet{Header: rtp.Header{Timestamp: 4242}})
+	select {
+	case ts := <-gotPkt:
+		if ts != 4242 {
+			t.Fatalf("got ts=%d, want 4242", ts)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("downstream consumer did not receive packets from rotated producer")
+	}
 }

@@ -4,10 +4,13 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"net"
+	"os"
 	"testing"
 	"time"
 
 	"github.com/AlexxIT/go2rtc/pkg/core"
+	"github.com/AlexxIT/go2rtc/pkg/xiaomi/crypto"
 )
 
 func testAVCC(nalus ...[]byte) []byte {
@@ -116,5 +119,50 @@ func TestProducerIgnoresAudioClockDiscontinuityWithoutAudioListeners(t *testing.
 	}
 	if got := <-videoCh; got.Timestamp == 0 {
 		t.Fatalf("unexpected second video packet: %+v", got)
+	}
+}
+
+type probeVideoOnlyConn struct {
+	stopTestConn
+	sent     bool
+	deadline time.Time
+	key      []byte
+}
+
+func (c *probeVideoOnlyConn) SetDeadline(t time.Time) error {
+	c.deadline = t
+	return nil
+}
+
+func (c *probeVideoOnlyConn) ReadPacket() ([]byte, []byte, error) {
+	if !c.sent {
+		c.sent = true
+		sps := []byte{0, 0, 0, 1, 0x67, 0x64, 0x00, 0x1f, 0xac, 0xd9, 0x40, 0x50, 0x05, 0xbb, 0x01, 0x10}
+		enc, err := crypto.Encode(sps, c.key)
+		if err != nil {
+			return nil, nil, err
+		}
+		hdr := make([]byte, hdrSize)
+		binary.LittleEndian.PutUint32(hdr[4:], codecH264)
+		binary.LittleEndian.PutUint32(hdr[8:], 1)
+		binary.LittleEndian.PutUint64(hdr[16:], 1000)
+		return hdr, enc, nil
+	}
+	return nil, nil, &net.OpError{Op: "read", Net: "udp", Err: os.ErrDeadlineExceeded}
+}
+
+func TestProbeContinuesVideoOnlyWhenAudioAbsentPastGrace(t *testing.T) {
+	key := make([]byte, 32)
+	conn := &probeVideoOnlyConn{stopTestConn: stopTestConn{version: "CS2"}, key: key}
+	client := &Client{Conn: conn, key: key}
+	medias, pending, err := probe(client, true, "test", time.Now())
+	if err != nil {
+		t.Fatalf("probe() failed when audio missing past grace: %v", err)
+	}
+	if len(medias) != 1 || medias[0].Kind != core.KindVideo {
+		t.Fatalf("expected 1 video media only, got %+v", medias)
+	}
+	if len(pending) != 1 {
+		t.Fatalf("expected 1 pending video packet, got %d", len(pending))
 	}
 }

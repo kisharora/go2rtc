@@ -1,7 +1,9 @@
 package miss
 
 import (
+	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"sync/atomic"
 	"time"
@@ -149,17 +151,30 @@ func Dial(rawURL string) (core.Producer, error) {
 	}, nil
 }
 
+const (
+	probeAudioGrace      = 1200 * time.Millisecond
+	probeMaxPending      = gopMax
+	probeMaxPendingBytes = 4 << 20
+)
+
 func probe(client *Client, audio bool, tag string, start time.Time) ([]*core.Media, []*Packet, error) {
-	_ = client.SetDeadline(time.Now().Add(15 * time.Second))
+	overallDeadline := time.Now().Add(15 * time.Second)
+	_ = client.SetDeadline(overallDeadline)
 
 	var vcodec, acodec *core.Codec
 	var pending []*Packet
-	var pendingSince time.Time
+	var pendingSince, audioDeadline time.Time
+	var pendingBytes int
 	var seenAny, seenVideo bool
 
 	for {
 		pkt, err := client.ReadPacket()
 		if err != nil {
+			var netErr net.Error
+			if vcodec != nil && audio && !audioDeadline.IsZero() && errors.As(err, &netErr) && netErr.Timeout() {
+				slog(tag, fmt.Sprintf("probe continuing video-only after %dms without audio", probeAudioGrace.Milliseconds()))
+				break
+			}
 			if vcodec != nil {
 				err = fmt.Errorf("no audio: %w", err)
 			} else if acodec != nil {
@@ -176,20 +191,19 @@ func probe(client *Client, audio bool, tag string, start time.Time) ([]*core.Med
 			seenVideo = true
 			slog(tag, fmt.Sprintf("first video at %dms", time.Since(start).Milliseconds()))
 		}
+		keyframe := false
 		switch pkt.CodecID {
 		case codecH264:
-			if vcodec == nil {
-				buf := annexb.EncodeToAVCC(pkt.Payload)
-				if h264.NALUType(buf) == h264.NALUTypeSPS {
-					vcodec = h264.AVCCToCodec(buf)
-				}
+			buf := annexb.EncodeToAVCC(pkt.Payload)
+			keyframe = h264.IsKeyframe(buf)
+			if vcodec == nil && h264.NALUType(buf) == h264.NALUTypeSPS {
+				vcodec = h264.AVCCToCodec(buf)
 			}
 		case codecH265:
-			if vcodec == nil {
-				buf := annexb.EncodeToAVCC(pkt.Payload)
-				if h265.NALUType(buf) == h265.NALUTypeVPS {
-					vcodec = h265.AVCCToCodec(buf)
-				}
+			buf := annexb.EncodeToAVCC(pkt.Payload)
+			keyframe = h265.IsKeyframe(buf)
+			if vcodec == nil && h265.NALUType(buf) == h265.NALUTypeVPS {
+				vcodec = h265.AVCCToCodec(buf)
 			}
 		case codecPCMA:
 			if acodec == nil {
@@ -206,9 +220,25 @@ func probe(client *Client, audio bool, tag string, start time.Time) ([]*core.Med
 				pendingSince = time.Now()
 				slog(tag, fmt.Sprintf("keyframe at %dms", time.Since(start).Milliseconds()))
 			}
-			pending = append(pending, pkt)
+			if audio && acodec == nil && audioDeadline.IsZero() {
+				audioDeadline = time.Now().Add(probeAudioGrace)
+				if audioDeadline.After(overallDeadline) {
+					audioDeadline = overallDeadline
+				}
+				_ = client.SetDeadline(audioDeadline)
+			}
+			if keyframe && (len(pending) >= probeMaxPending || pendingBytes+len(pkt.Payload) > probeMaxPendingBytes) {
+				clear(pending)
+				pending = pending[:0]
+				pendingBytes = 0
+				pendingSince = time.Now()
+			}
+			if len(pending) < probeMaxPending && pendingBytes+len(pkt.Payload) <= probeMaxPendingBytes {
+				pending = append(pending, pkt)
+				pendingBytes += len(pkt.Payload)
+			}
 		}
-		if vcodec != nil && (acodec != nil || !audio) {
+		if vcodec != nil && (!audio || acodec != nil || (!audioDeadline.IsZero() && !time.Now().Before(audioDeadline))) {
 			break
 		}
 	}

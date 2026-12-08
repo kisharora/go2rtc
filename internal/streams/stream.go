@@ -138,6 +138,21 @@ func (s *Stream) LiveConns() []core.Producer {
 	return out
 }
 
+// RotateConn closes and replaces the matching producer connection synchronously
+// while preserving downstream consumer track attachments.
+func (s *Stream) RotateConn(target core.Producer) error {
+	if target == nil {
+		return nil
+	}
+	producers, _ := s.snapshot()
+	for _, p := range producers {
+		if p.snapshotConn() == target {
+			return p.rotateConn(target)
+		}
+	}
+	return nil
+}
+
 // SourceURLs returns the configured source URLs of this stream.
 func (s *Stream) SourceURLs() []string {
 	producers, _ := s.snapshot()

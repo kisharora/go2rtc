@@ -14,10 +14,11 @@ import (
 )
 
 var (
-	ErrHistoryUnverified  = errors.New("miss: microSD protocol not verified for this model and firmware")
-	ErrHistoryBounds      = errors.New("miss: history message exceeds bounds or has an invalid length")
-	ErrHistoryCorrelation = errors.New("miss: history response does not match the active request")
-	ErrHistoryIncomplete  = errors.New("miss: history reply is incomplete")
+	ErrHistoryUnverified   = errors.New("miss: microSD protocol not verified for this model and firmware")
+	ErrHistoryBounds       = errors.New("miss: history message exceeds bounds or has an invalid length")
+	ErrHistoryCorrelation  = errors.New("miss: history response does not match the active request")
+	ErrHistoryIncomplete   = errors.New("miss: history reply is incomplete")
+	ErrHistoryChannelReset = errors.New("miss: history channel ended and requires session reset")
 )
 
 const (
@@ -134,6 +135,12 @@ type historyReply struct {
 }
 
 func (t *HistoryTransfer) Close() error { return t.channel.Close() }
+
+func (t *HistoryTransfer) isEnded() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.ended
+}
 
 // request is deliberately private: verified profiles must choose read-only
 // commands. Arbitrary callers cannot send speculative opcodes to a camera.

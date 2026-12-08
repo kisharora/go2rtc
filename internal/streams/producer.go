@@ -21,6 +21,11 @@ const (
 	stateInternal
 )
 
+type dialAttempt struct {
+	done chan struct{}
+	err  error
+}
+
 type Producer struct {
 	core.Listener
 
@@ -34,6 +39,7 @@ type Producer struct {
 	state    state
 	mu       sync.Mutex
 	workerID int
+	dialing  *dialAttempt
 }
 
 const SourceTemplate = "{input}"
@@ -75,20 +81,53 @@ func (p *Producer) snapshotStateConn() (state, core.Producer, string) {
 }
 
 func (p *Producer) Dial() error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	for {
+		p.mu.Lock()
+		if p.state != stateNone {
+			p.mu.Unlock()
+			return nil
+		}
+		if attempt := p.dialing; attempt != nil {
+			p.mu.Unlock()
+			<-attempt.done
+			if attempt.err != nil {
+				return attempt.err
+			}
+			continue
+		}
+		attempt := &dialAttempt{done: make(chan struct{})}
+		p.dialing = attempt
+		rawURL := p.url
+		workerGen := p.workerID
+		p.mu.Unlock()
 
-	if p.state == stateNone {
-		conn, err := GetProducer(p.url)
+		conn, err := GetProducer(rawURL)
+
+		p.mu.Lock()
+		if p.dialing == attempt {
+			p.dialing = nil
+		}
 		if err != nil {
+			attempt.err = err
+			close(attempt.done)
+			p.mu.Unlock()
 			return err
 		}
-
+		if p.state != stateNone || p.workerID != workerGen {
+			close(attempt.done)
+			p.mu.Unlock()
+			_ = conn.Stop()
+			if p.workerID != workerGen {
+				return errors.New("streams: dial cancelled")
+			}
+			continue
+		}
 		p.conn = conn
 		p.state = stateMedias
+		close(attempt.done)
+		p.mu.Unlock()
+		return nil
 	}
-
-	return nil
 }
 
 func (p *Producer) GetMedias() []*core.Media {
@@ -186,13 +225,14 @@ func (p *Producer) worker(conn core.Producer, workerID int) {
 	if err := conn.Start(); err != nil {
 		p.mu.Lock()
 		closed := p.workerID != workerID
+		rawURL := p.url
 		p.mu.Unlock()
 
 		if closed {
 			return
 		}
 
-		log.Warn().Err(err).Str("url", p.url).Caller().Send()
+		log.Warn().Err(err).Str("url", rawURL).Caller().Send()
 	}
 
 	p.reconnect(workerID, 0)
@@ -200,18 +240,27 @@ func (p *Producer) worker(conn core.Producer, workerID int) {
 
 func (p *Producer) reconnect(workerID, retry int) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
-
 	if p.workerID != workerID {
-		log.Trace().Msgf("[streams] stop reconnect url=%s", p.url)
+		url := p.url
+		p.mu.Unlock()
+		log.Trace().Msgf("[streams] stop reconnect url=%s", url)
 		return
 	}
+	rawURL := p.url
+	p.mu.Unlock()
 
-	log.Debug().Msgf("[streams] retry=%d to url=%s", retry, p.url)
+	log.Debug().Msgf("[streams] retry=%d to url=%s", retry, rawURL)
 
-	conn, err := GetProducer(p.url)
+	conn, err := GetProducer(rawURL)
 	if err != nil {
 		log.Debug().Msgf("[streams] producer=%s", err)
+
+		p.mu.Lock()
+		stopped := p.workerID != workerID
+		p.mu.Unlock()
+		if stopped {
+			return
+		}
 
 		timeout := time.Minute
 		if retry < 5 {
@@ -225,6 +274,13 @@ func (p *Producer) reconnect(workerID, retry int) {
 		time.AfterFunc(timeout, func() {
 			p.reconnect(workerID, retry+1)
 		})
+		return
+	}
+
+	p.mu.Lock()
+	if p.workerID != workerID {
+		p.mu.Unlock()
+		_ = conn.Stop()
 		return
 	}
 
@@ -259,12 +315,100 @@ func (p *Producer) reconnect(workerID, retry int) {
 		}
 	}
 
-	// stop previous connection after moving tracks (fix ghost exec/ffmpeg)
-	_ = p.conn.Stop()
-	// swap connections
+	oldConn := p.conn
 	p.conn = conn
+	p.mu.Unlock()
+
+	if oldConn != nil {
+		// stop previous connection after moving tracks (fix ghost exec/ffmpeg)
+		_ = oldConn.Stop()
+	}
 
 	go p.worker(conn, workerID)
+}
+
+func (p *Producer) rotateConn(target core.Producer) error {
+	p.mu.Lock()
+	for p.dialing != nil {
+		ch := p.dialing.done
+		p.mu.Unlock()
+		<-ch
+		p.mu.Lock()
+	}
+	if p.conn != target {
+		p.mu.Unlock()
+		return nil
+	}
+	attempt := &dialAttempt{done: make(chan struct{})}
+	p.dialing = attempt
+	p.workerID++
+	gen := p.workerID
+	rawURL := p.url
+	oldConn := p.conn
+	p.conn = nil
+	p.mu.Unlock()
+
+	// Release the old native camera session before dialing a replacement.
+	_ = oldConn.Stop()
+
+	newConn, err := GetProducer(rawURL)
+
+	p.mu.Lock()
+	if p.dialing == attempt {
+		p.dialing = nil
+	}
+	if err != nil {
+		attempt.err = err
+		if p.workerID == gen && p.state == stateStart {
+			go p.reconnect(gen, 0)
+		}
+		close(attempt.done)
+		p.mu.Unlock()
+		return err
+	}
+	if p.workerID != gen {
+		close(attempt.done)
+		p.mu.Unlock()
+		_ = newConn.Stop()
+		return errors.New("streams: rotate cancelled")
+	}
+
+	for _, media := range newConn.GetMedias() {
+		switch media.Direction {
+		case core.DirectionRecvonly:
+			for i, receiver := range p.receivers {
+				codec := media.MatchCodec(receiver.Codec)
+				if codec == nil {
+					continue
+				}
+				track, err := newConn.GetTrack(media, codec)
+				if err != nil {
+					continue
+				}
+				receiver.Replace(track)
+				p.receivers[i] = track
+				break
+			}
+		case core.DirectionSendonly:
+			for _, sender := range p.senders {
+				codec := media.MatchCodec(sender.Codec)
+				if codec == nil {
+					continue
+				}
+				_ = newConn.(core.Consumer).AddTrack(media, codec, sender)
+			}
+		}
+	}
+
+	p.conn = newConn
+	startWorker := p.state == stateStart
+	close(attempt.done)
+	p.mu.Unlock()
+
+	if startWorker {
+		go p.worker(newConn, gen)
+	}
+	return nil
 }
 
 func (p *Producer) stopIfUnused() {
@@ -296,9 +440,10 @@ func (p *Producer) stopLocked() {
 		log.Trace().Msgf("[streams] skip stop external producer")
 		return
 	case stateNone:
+		p.workerID++
 		log.Trace().Msgf("[streams] skip stop none producer")
 		return
-	case stateStart:
+	case stateStart, stateMedias, stateTracks:
 		p.workerID++
 	}
 

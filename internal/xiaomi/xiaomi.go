@@ -79,27 +79,56 @@ func Init() {
 
 var log zerolog.Logger
 
+type cloudFlight struct {
+	done  chan struct{}
+	cloud *xiaomi.Cloud
+	err   error
+}
+
 var tokens map[string]string
 var clouds map[string]*xiaomi.Cloud
+var cloudFlights = map[string]*cloudFlight{}
 var cloudsMu sync.Mutex
 
 func getCloud(userID string) (*xiaomi.Cloud, error) {
 	cloudsMu.Lock()
-	defer cloudsMu.Unlock()
-
 	if cloud := clouds[userID]; cloud != nil {
+		cloudsMu.Unlock()
 		return cloud, nil
 	}
+	if flight := cloudFlights[userID]; flight != nil {
+		cloudsMu.Unlock()
+		<-flight.done
+		return flight.cloud, flight.err
+	}
+	flight := &cloudFlight{done: make(chan struct{})}
+	cloudFlights[userID] = flight
+	token := tokens[userID]
+	cloudsMu.Unlock()
 
 	cloud := xiaomi.NewCloud(AppXiaomiHome)
-	if err := cloud.LoginWithToken(userID, tokens[userID]); err != nil {
+	err := cloud.LoginWithToken(userID, token)
+
+	cloudsMu.Lock()
+	delete(cloudFlights, userID)
+	if err != nil {
+		flight.err = err
+		close(flight.done)
+		cloudsMu.Unlock()
+		cloud.Close()
 		return nil, err
 	}
 	if clouds == nil {
 		clouds = map[string]*xiaomi.Cloud{userID: cloud}
+	} else if existing := clouds[userID]; existing != nil {
+		cloud.Close()
+		cloud = existing
 	} else {
 		clouds[userID] = cloud
 	}
+	flight.cloud = cloud
+	close(flight.done)
+	cloudsMu.Unlock()
 	return cloud, nil
 }
 

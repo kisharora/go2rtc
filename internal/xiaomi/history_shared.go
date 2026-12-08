@@ -145,6 +145,32 @@ func parseHistoryWindow(r *http.Request) (time.Time, time.Time, bool) {
 	return from, to, true
 }
 
+func pinAndRunHistory(ctx context.Context, src string, stream *streams.Stream, op func(*miss.Producer) error) error {
+	for attempt := 0; attempt < 2; attempt++ {
+		producer, release, err := pinHistoryProducer(stream)
+		if err != nil {
+			return err
+		}
+		err = op(producer)
+		if err == nil {
+			release()
+			return nil
+		}
+		if attempt == 0 && errors.Is(err, miss.ErrHistoryChannelReset) && ctx.Err() == nil {
+			log.Warn().Str("camera", src).Msg("[history] CH1 ended on previous request; rotating camera session once")
+			rotErr := stream.RotateConn(producer)
+			release()
+			if rotErr != nil {
+				return err
+			}
+			continue
+		}
+		release()
+		return err
+	}
+	return miss.ErrHistoryChannelReset
+}
+
 func serveSharedHistory(w http.ResponseWriter, r *http.Request, src, operation string, stream *streams.Stream, identity historyIdentity) {
 	ctx, cancel := context.WithTimeout(r.Context(), 55*time.Second)
 	defer cancel()
@@ -155,13 +181,30 @@ func serveSharedHistory(w http.ResponseWriter, r *http.Request, src, operation s
 			historyJSON(w, src, "invalid_request", nil)
 			return
 		}
-		producer, release, err := pinHistoryProducer(stream)
-		if err != nil {
-			historyFailure(w, src, err)
-			return
-		}
-		defer release()
-		clips, err := producer.HistoryCatalogue(ctx, identity.firmware)
+		var clips []miss.HistoryClip
+		var spans []miss.HistoryEventSpan
+		err := pinAndRunHistory(ctx, src, stream, func(producer *miss.Producer) error {
+			var e error
+			clips, e = producer.HistoryCatalogue(ctx, identity.firmware)
+			if e != nil {
+				return e
+			}
+			if miss.HistoryEventsSupported(identity.model, identity.firmware) {
+				events, evErr := producer.HistoryEvents(ctx, identity.firmware)
+				if evErr != nil {
+					log.Warn().Err(evErr).Str("camera", src).Msg("[history] events fetch skipped")
+				} else {
+					inWindow := make([]miss.HistoryEvent, 0, len(events))
+					for _, ev := range events {
+						if !ev.Time.Before(from) && !ev.Time.After(to) {
+							inWindow = append(inWindow, ev)
+						}
+					}
+					spans = miss.BuildEventSpans(inWindow, 6*time.Second, 6*time.Second)
+				}
+			}
+			return nil
+		})
 		if err != nil {
 			historyFailure(w, src, err)
 			return
@@ -172,20 +215,8 @@ func serveSharedHistory(w http.ResponseWriter, r *http.Request, src, operation s
 				selected = append(selected, clip)
 			}
 		}
-		spans := make([]miss.HistoryEventSpan, 0)
-		if miss.HistoryEventsSupported(identity.model, identity.firmware) {
-			events, evErr := producer.HistoryEvents(ctx, identity.firmware)
-			if evErr != nil {
-				log.Warn().Err(evErr).Str("camera", src).Msg("[history] events fetch skipped")
-			} else {
-				inWindow := make([]miss.HistoryEvent, 0, len(events))
-				for _, ev := range events {
-					if !ev.Time.Before(from) && !ev.Time.After(to) {
-						inWindow = append(inWindow, ev)
-					}
-				}
-				spans = miss.BuildEventSpans(inWindow, 6*time.Second, 6*time.Second)
-			}
+		if spans == nil {
+			spans = make([]miss.HistoryEventSpan, 0)
 		}
 		state := "ready"
 		if len(selected) == 0 {
@@ -199,13 +230,12 @@ func serveSharedHistory(w http.ResponseWriter, r *http.Request, src, operation s
 			historyJSON(w, src, "invalid_request", nil)
 			return
 		}
-		producer, release, err := pinHistoryProducer(stream)
-		if err != nil {
-			historyFailure(w, src, err)
-			return
-		}
-		defer release()
-		events, err := producer.HistoryEvents(ctx, identity.firmware)
+		var events []miss.HistoryEvent
+		err := pinAndRunHistory(ctx, src, stream, func(producer *miss.Producer) error {
+			var e error
+			events, e = producer.HistoryEvents(ctx, identity.firmware)
+			return e
+		})
 		if err != nil {
 			historyFailure(w, src, err)
 			return
@@ -226,13 +256,13 @@ func serveSharedHistory(w http.ResponseWriter, r *http.Request, src, operation s
 			historyJSON(w, src, "invalid_request", nil)
 			return
 		}
-		producer, release, err := pinHistoryProducer(stream)
-		if err != nil {
-			historyFailure(w, src, err)
-			return
-		}
-		raw, clip, err := producer.HistoryFile(ctx, identity.firmware, body.ClipID)
-		release() // ffmpeg/remux and HTTP delivery need no physical camera lease.
+		var raw []byte
+		var clip miss.HistoryClip
+		err := pinAndRunHistory(ctx, src, stream, func(producer *miss.Producer) error {
+			var e error
+			raw, clip, e = producer.HistoryFile(ctx, identity.firmware, body.ClipID)
+			return e
+		})
 		if err != nil {
 			historyFailure(w, src, err)
 			return
