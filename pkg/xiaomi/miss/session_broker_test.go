@@ -7,11 +7,11 @@ import (
 	"testing"
 )
 
-func TestPhysicalCameraOwnershipIgnoresAliasesAndQuality(t *testing.T) {
-	a, _ := url.Parse("xiaomi://relay/?did=42&model=chuangmi.camera.ipc019&subtype=sd")
-	b, _ := url.Parse("xiaomi://other-relay/?did=42&model=chuangmi.camera.ipc019&subtype=hd")
+func TestPhysicalCameraOwnershipIgnoresAliasesAndQualityOnLegacy(t *testing.T) {
+	a, _ := url.Parse("xiaomi://relay/?did=42&model=chuangmi.camera.ipc019&vendor=tutk&subtype=sd")
+	b, _ := url.Parse("xiaomi://other-relay/?did=42&model=chuangmi.camera.ipc019&vendor=tutk&subtype=hd")
 	if physicalCameraKey(a) != physicalCameraKey(b) {
-		t.Fatal("quality/relay split a physical camera")
+		t.Fatal("quality/relay split a legacy physical camera")
 	}
 	broker := nativeSessionBroker{active: map[string]bool{}}
 	release, err := broker.acquire(physicalCameraKey(a))
@@ -19,7 +19,7 @@ func TestPhysicalCameraOwnershipIgnoresAliasesAndQuality(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err = broker.acquire(physicalCameraKey(b)); !errors.Is(err, ErrCameraBusy) {
-		t.Fatal("competing peer admitted")
+		t.Fatal("competing legacy peer admitted")
 	}
 	release()
 	release()
@@ -28,6 +28,47 @@ func TestPhysicalCameraOwnershipIgnoresAliasesAndQuality(t *testing.T) {
 		t.Fatal("release blocked reconnect", err)
 	}
 	next()
+}
+
+func TestCS2AllowsConcurrentHDAndSDWhileBlockingDuplicateTier(t *testing.T) {
+	hd, _ := url.Parse("xiaomi://relay/?did=42&model=chuangmi.camera.021a04&vendor=cs2&subtype=hd")
+	sd, _ := url.Parse("xiaomi://other-relay/?did=42&model=chuangmi.camera.021a04&vendor=cs2&subtype=sd")
+	sdNum, _ := url.Parse("xiaomi://relay/?did=42&model=chuangmi.camera.021a04&vendor=cs2&subtype=1")
+	upgrade, _ := url.Parse("xiaomi://relay/?did=42&model=chuangmi.camera.021a04&vendor=cs2&subtype=upgrade")
+	ch2, _ := url.Parse("xiaomi://relay/?did=42&model=chuangmi.camera.021a04&vendor=cs2&subtype=sd&channel=2")
+
+	if physicalCameraKey(hd) == physicalCameraKey(sd) {
+		t.Fatal("cs2 hd and sd should hold independent stream slots")
+	}
+	if physicalCameraKey(hd) != physicalCameraKey(upgrade) {
+		t.Fatal("cs2 upgrade must share main ownership with hd")
+	}
+	if physicalCameraKey(sd) != physicalCameraKey(sdNum) {
+		t.Fatal("cs2 numeric subtype=1 must share ownership with subtype=sd")
+	}
+	if physicalCameraKey(sd) == physicalCameraKey(ch2) {
+		t.Fatal("channel=2 should not collide with channel=0")
+	}
+
+	broker := nativeSessionBroker{active: map[string]bool{}}
+	relHD, err := broker.acquire(physicalCameraKey(hd))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer relHD()
+
+	relSD, err := broker.acquire(physicalCameraKey(sd))
+	if err != nil {
+		t.Fatalf("concurrent cs2 sd blocked by hd: %v", err)
+	}
+	defer relSD()
+
+	if _, err := broker.acquire(physicalCameraKey(upgrade)); !errors.Is(err, ErrCameraBusy) {
+		t.Fatal("duplicate cs2 main tier admitted")
+	}
+	if _, err := broker.acquire(physicalCameraKey(sdNum)); !errors.Is(err, ErrCameraBusy) {
+		t.Fatal("duplicate cs2 sd tier admitted")
+	}
 }
 
 func TestNativeBrokerHasSingleOwnerUnderConcurrentDial(t *testing.T) {

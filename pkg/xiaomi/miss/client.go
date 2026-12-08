@@ -54,10 +54,9 @@ func NewClient(rawURL string) (*Client, error) {
 
 	model := query.Get("model")
 
-	// All aliases of one camera share native ownership. An unmeasured second
-	// SD/HD peer is unsafe on older models such as ipc019. go2rtc still shares
-	// each existing producer with any number of downstream consumers, and an
-	// ffmpeg derivative of that producer never creates another MISS client.
+	// Each stream tier (main vs native sd) owns one native session per CS2
+	// camera, while non-CS2 legacy cameras retain single physical ownership.
+	// go2rtc shares each active producer with any number of downstream RTSP peers.
 	release, err := cameraSessions.acquire(physicalCameraKey(u))
 	if err != nil {
 		return nil, err

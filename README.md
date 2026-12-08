@@ -25,7 +25,9 @@ remotely.
   session, exactly as the Xiaomi Home app does.
 - **Two-way audio (talk-back).** Listen to the camera's microphone **and** push audio
   to its speaker — backchannel supported, so you can talk through the camera.
-- **HD and 360p of one camera as separate streams** (`subtype=hd|sd`), plus
+- **Concurrent native HD and 360p (SD) streams from one camera** (`subtype=hd` and
+  `subtype=sd` simultaneously at full camera frame rate with zero FFmpeg transcoding
+  or session eviction on CS2 models such as `021a04`, `026c05`, and `ipc019`), plus
   `subtype=upgrade` (360p first, then HD in the same session) for a fast first
   picture.
 - **Fast connects.** A concurrent direct NAT punch with port prediction (sweeping the

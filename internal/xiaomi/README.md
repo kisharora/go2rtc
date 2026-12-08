@@ -53,8 +53,11 @@ You can change camera quality: `subtype=hd/sd/auto/0-5`.
 
 ```yaml
 streams:
-  xiaomi1: xiaomi://***&subtype=sd
+  xiaomi1_hd: xiaomi://1234567890:i2@192.168.1.123?did=9876543210&model=chuangmi.camera.026c05&subtype=hd
+  xiaomi1_sd: xiaomi://1234567890:i2@192.168.1.123?did=9876543210&model=chuangmi.camera.026c05&subtype=sd
 ```
+
+On CS2 cameras, `subtype=hd` (main tier) and `subtype=sd` (native `640×360` tier, typically 20 fps HEVC) can run **simultaneously** against the same physical camera with no FFmpeg transcoding — ideal for multi-camera grid tiles alongside full-resolution playback. Note `producer.Stop()` closes CS2 sessions with `F0` teardown rather than sending `cmdVideoStop`, so stopping `_sd` never interrupts an active `_hd` stream.
 
 You can use a second channel for dual cameras: `channel=2`.
 
