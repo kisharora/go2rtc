@@ -155,6 +155,16 @@ func Delete(name string) {
 	delete(streams, name)
 }
 
+func snapshotStreams() map[string]*Stream {
+	streamsMu.Lock()
+	defer streamsMu.Unlock()
+	snap := make(map[string]*Stream, len(streams))
+	for name, stream := range streams {
+		snap[name] = stream
+	}
+	return snap
+}
+
 func GetAllNames() []string {
 	streamsMu.Lock()
 	names := make([]string, 0, len(streams))
@@ -166,11 +176,10 @@ func GetAllNames() []string {
 }
 
 func GetAllSources() map[string][]string {
-	streamsMu.Lock()
-	sources := make(map[string][]string, len(streams))
-	for name, stream := range streams {
+	snap := snapshotStreams()
+	sources := make(map[string][]string, len(snap))
+	for name, stream := range snap {
 		sources[name] = stream.Sources()
 	}
-	streamsMu.Unlock()
 	return sources
 }

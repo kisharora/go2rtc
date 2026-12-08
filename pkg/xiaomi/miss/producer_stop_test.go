@@ -2,7 +2,10 @@ package miss
 
 import (
 	"encoding/binary"
+	"errors"
+	"io"
 	"testing"
+	"time"
 
 	"github.com/AlexxIT/go2rtc/pkg/core"
 )
@@ -68,5 +71,50 @@ func TestNonCS2StopKeepsExplicitVideoStop(t *testing.T) {
 	}
 	if conn.commands != 1 || conn.closes != 1 {
 		t.Fatalf("commands=%d closes=%d", conn.commands, conn.closes)
+	}
+}
+
+type audioIsolationTestConn struct{ stopTestConn }
+
+func (c *audioIsolationTestConn) ReadPacket() ([]byte, []byte, error) {
+	return nil, nil, io.EOF
+}
+
+func (c *audioIsolationTestConn) SetDeadline(time.Time) error { return nil }
+
+func TestProducerIgnoresAudioClockDiscontinuityWithoutAudioListeners(t *testing.T) {
+	videoCodec := &core.Codec{Name: core.CodecH264, PayloadType: core.PayloadTypeRAW, ClockRate: 90000}
+	audioCodec := &core.Codec{Name: core.CodecPCMA, PayloadType: 8, ClockRate: 16000}
+	videoRecv := core.NewReceiver(&core.Media{}, videoCodec)
+	audioRecv := core.NewReceiver(&core.Media{}, audioCodec)
+	_, videoCh := attachTestChild(t, videoRecv)
+
+	conn := &audioIsolationTestConn{stopTestConn: stopTestConn{version: "CS2"}}
+	client := &Client{Conn: conn, key: make([]byte, 32)}
+	p := &Producer{
+		Connection: core.Connection{
+			Transport: client,
+			Receivers: []*core.Receiver{videoRecv, audioRecv},
+		},
+		client:         client,
+		opened:         time.Now(),
+		sourceAudioPTS: true,
+		pending: []*Packet{
+			{CodecID: codecH264, Sequence: 1, Timestamp: 1000, Payload: []byte{0, 0, 0, 1, 0x65, 0x01}},
+			// Timestamp=0 triggers an invalid audio clock error if processed.
+			{CodecID: codecPCMA, Sequence: 2, Timestamp: 0, Flags: 152, Payload: make([]byte, 640)},
+			{CodecID: codecH264, Sequence: 3, Timestamp: 1040, Payload: []byte{0, 0, 0, 1, 0x41, 0x02}},
+		},
+	}
+
+	err := p.Start()
+	if !errors.Is(err, io.EOF) {
+		t.Fatalf("Producer.Start() err = %v, want io.EOF", err)
+	}
+	if got := <-videoCh; got.Timestamp == 0 {
+		t.Fatalf("unexpected first video packet: %+v", got)
+	}
+	if got := <-videoCh; got.Timestamp == 0 {
+		t.Fatalf("unexpected second video packet: %+v", got)
 	}
 }

@@ -70,3 +70,44 @@ func TestGOPCacheSuppressesPreIDRPFramesAndStaleReplay(t *testing.T) {
 	g.write(recv, nextIDR, true)
 	require.Equal(t, nextIDR, <-ch3)
 }
+
+func TestGOPCacheOverflowKeepsExistingViewerStreaming(t *testing.T) {
+	codec := &core.Codec{Name: core.CodecH264, PayloadType: core.PayloadTypeRAW, ClockRate: 90000}
+	recv := core.NewReceiver(&core.Media{}, codec)
+	_, existing := attachTestChild(t, recv)
+
+	var g gopCache
+	idr := &core.Packet{Header: rtp.Header{Timestamp: 1000}, Payload: []byte{0, 0, 0, 2, 0x65, 0x01}}
+	g.write(recv, idr, true)
+	require.Equal(t, idr, <-existing)
+
+	// Exceed gopMax frames within the same GOP.
+	for i := 1; i <= gopMax+5; i++ {
+		p := &core.Packet{Header: rtp.Header{Timestamp: uint32(1000 + i)}, Payload: []byte{0, 0, 0, 2, 0x41, byte(i)}}
+		g.write(recv, p, false)
+		select {
+		case got := <-existing:
+			require.Equal(t, p, got)
+		case <-time.After(time.Second):
+			t.Fatalf("existing viewer stopped receiving P-frame %d after gopCache overflow", i)
+		}
+	}
+	require.True(t, g.overflow)
+	require.Empty(t, g.frames)
+
+	// Late joiner after overflow must wait for the next keyframe rather than receiving orphan P-frames.
+	_, lateJoiner := attachTestChild(t, recv)
+	orphan := &core.Packet{Header: rtp.Header{Timestamp: 9000}, Payload: []byte{0, 0, 0, 2, 0x41, 0x7f}}
+	g.write(recv, orphan, false)
+	require.Equal(t, orphan, <-existing)
+	select {
+	case pkt := <-lateJoiner:
+		t.Fatalf("late joiner received orphan P-frame after overflow: %+v", pkt)
+	case <-time.After(25 * time.Millisecond):
+	}
+
+	nextIDR := &core.Packet{Header: rtp.Header{Timestamp: 10000}, Payload: []byte{0, 0, 0, 2, 0x65, 0x02}}
+	g.write(recv, nextIDR, true)
+	require.Equal(t, nextIDR, <-existing)
+	require.Equal(t, nextIDR, <-lateJoiner)
+}

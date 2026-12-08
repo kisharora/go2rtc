@@ -276,7 +276,6 @@ func (c *Conn) packetWriter(codec *core.Codec, channel, payloadType uint8) core.
 		}
 
 		if !video {
-			packet.Marker = true // better to have marker on all audio packets
 			clone.Marker = true
 		}
 
@@ -311,7 +310,7 @@ func (c *Conn) packetWriter(codec *core.Codec, channel, payloadType uint8) core.
 			ready = c.playOK
 			c.stateMu.Unlock()
 		}
-		if !packet.Marker || !ready {
+		if !clone.Marker || !ready {
 			// collect continious video packets to buffer
 			// or wait OK for PLAY command for backchannel
 			//log.Printf("[rtsp] collecting buffer ok=%t", c.playOK)

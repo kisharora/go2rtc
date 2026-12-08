@@ -47,11 +47,31 @@ func NewProducer(source string) *Producer {
 }
 
 func (p *Producer) SetSource(s string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	if p.template == "" {
 		p.url = s
 	} else {
 		p.url = strings.Replace(p.template, SourceTemplate, s, 1)
 	}
+}
+
+func (p *Producer) sourceURL() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.url
+}
+
+func (p *Producer) snapshotConn() core.Producer {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.conn
+}
+
+func (p *Producer) snapshotStateConn() (state, core.Producer, string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.state, p.conn, p.url
 }
 
 func (p *Producer) Dial() error {
@@ -132,10 +152,15 @@ func (p *Producer) AddTrack(media *core.Media, codec *core.Codec, track *core.Re
 }
 
 func (p *Producer) MarshalJSON() ([]byte, error) {
-	if conn := p.conn; conn != nil {
+	p.mu.Lock()
+	conn := p.conn
+	rawURL := p.url
+	p.mu.Unlock()
+
+	if conn != nil {
 		return json.Marshal(conn)
 	}
-	info := map[string]string{"url": p.url}
+	info := map[string]string{"url": rawURL}
 	return json.Marshal(info)
 }
 
@@ -242,10 +267,30 @@ func (p *Producer) reconnect(workerID, retry int) {
 	go p.worker(conn, workerID)
 }
 
-func (p *Producer) stop() {
+func (p *Producer) stopIfUnused() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	for _, track := range p.receivers {
+		if len(track.Node.Childs()) > 0 {
+			return
+		}
+	}
+	for _, track := range p.senders {
+		if len(track.Node.Childs()) > 0 {
+			return
+		}
+	}
+	p.stopLocked()
+}
+
+func (p *Producer) stop() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.stopLocked()
+}
+
+func (p *Producer) stopLocked() {
 	switch p.state {
 	case stateExternal:
 		log.Trace().Msgf("[streams] skip stop external producer")

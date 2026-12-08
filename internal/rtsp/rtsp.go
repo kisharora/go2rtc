@@ -125,6 +125,7 @@ func rtspHandler(rawURL string) (core.Producer, error) {
 	}
 
 	if err := conn.Describe(); err != nil {
+		_ = conn.Close()
 		if !conn.Backchannel {
 			return nil, err
 		}
@@ -136,6 +137,7 @@ func rtspHandler(rawURL string) (core.Producer, error) {
 			return nil, err
 		}
 		if err = conn.Describe(); err != nil {
+			_ = conn.Close()
 			return nil, err
 		}
 	}

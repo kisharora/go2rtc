@@ -47,16 +47,24 @@ func NewStream(source any) *Stream {
 	}
 }
 
+func (s *Stream) snapshot() ([]*Producer, []core.Consumer) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]*Producer(nil), s.producers...), append([]core.Consumer(nil), s.consumers...)
+}
+
 func (s *Stream) Sources() []string {
-	sources := make([]string, 0, len(s.producers))
-	for _, prod := range s.producers {
-		sources = append(sources, prod.url)
+	producers, _ := s.snapshot()
+	sources := make([]string, 0, len(producers))
+	for _, prod := range producers {
+		sources = append(sources, prod.sourceURL())
 	}
 	return sources
 }
 
 func (s *Stream) SetSource(source string) {
-	for _, prod := range s.producers {
+	producers, _ := s.snapshot()
+	for _, prod := range producers {
 		prod.SetSource(source)
 	}
 }
@@ -100,57 +108,42 @@ func (s *Stream) stopProducers() {
 		return
 	}
 
-	s.mu.Lock()
-producers:
-	for _, producer := range s.producers {
-		for _, track := range producer.receivers {
-			if len(track.Senders()) > 0 {
-				continue producers
-			}
-		}
-		for _, track := range producer.senders {
-			if len(track.Senders()) > 0 {
-				continue producers
-			}
-		}
-		producer.stop()
+	producers, _ := s.snapshot()
+	for _, producer := range producers {
+		producer.stopIfUnused()
 	}
-	s.mu.Unlock()
 }
 
 func (s *Stream) MarshalJSON() ([]byte, error) {
+	producers, consumers := s.snapshot()
 	var info = struct {
 		Producers []*Producer     `json:"producers"`
 		Consumers []core.Consumer `json:"consumers"`
 	}{
-		Producers: s.producers,
-		Consumers: s.consumers,
+		Producers: producers,
+		Consumers: consumers,
 	}
 	return json.Marshal(info)
 }
 
 // LiveConns returns the running producer connections of this stream.
 func (s *Stream) LiveConns() []core.Producer {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	producers, _ := s.snapshot()
 	var out []core.Producer
-	for _, p := range s.producers {
-		p.mu.Lock()
-		if p.conn != nil {
-			out = append(out, p.conn)
+	for _, p := range producers {
+		if conn := p.snapshotConn(); conn != nil {
+			out = append(out, conn)
 		}
-		p.mu.Unlock()
 	}
 	return out
 }
 
 // SourceURLs returns the configured source URLs of this stream.
 func (s *Stream) SourceURLs() []string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	producers, _ := s.snapshot()
 	var out []string
-	for _, p := range s.producers {
-		out = append(out, p.url)
+	for _, p := range producers {
+		out = append(out, p.sourceURL())
 	}
 	return out
 }

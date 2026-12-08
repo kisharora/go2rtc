@@ -340,7 +340,18 @@ func (p *Producer) Start() (err error) {
 				name = core.CodecH265
 			}
 		case codecPCMA:
-			name = core.CodecPCMA
+			var audioRecv *core.Receiver
+			for _, recv := range p.Receivers {
+				if recv.Codec.Name == core.CodecPCMA {
+					audioRecv = recv
+					break
+				}
+			}
+			// Do not let unused audio frames or camera audio clock glitches
+			// tear down active video-only viewers.
+			if audioRecv == nil || len(audioRecv.Node.Childs()) == 0 {
+				continue
+			}
 			packets, gap, clockErr := p.audioClock.pcmaPackets(pkt, p.sourceAudioPTS, p.audioGapSilence)
 			if clockErr != nil {
 				exitReason.Store("source_audio_clock_discontinuity")
@@ -360,13 +371,8 @@ func (p *Producer) Start() (err error) {
 						pkt.Sequence, gap, pkt.SampleRate(), state.Gaps, state.MissingSamples, state.ConcealedSamples))
 				}
 			}
-			for _, recv := range p.Receivers {
-				if recv.Codec.Name == name {
-					for _, audioPacket := range packets {
-						recv.WriteRTP(audioPacket)
-					}
-					break
-				}
+			for _, audioPacket := range packets {
+				audioRecv.WriteRTP(audioPacket)
 			}
 			continue
 		case codecOPUS:
@@ -415,6 +421,7 @@ func (p *Producer) Start() (err error) {
 // on a keyframe; viewers sharing a session need the cache. The replayed
 // frames keep their times: the player plays them out fast to live.
 type gopCache struct {
+	anchored bool
 	frames   []*core.Packet
 	keyAt    time.Time
 	overflow bool
@@ -430,21 +437,24 @@ const (
 
 func (g *gopCache) write(recv *core.Receiver, pkt *core.Packet, keyframe bool) {
 	if keyframe {
+		clear(g.frames)
 		g.frames = g.frames[:0]
+		g.anchored = true
 		g.keyAt = time.Now()
 		g.overflow = false
 	}
-	if !g.overflow && (keyframe || len(g.frames) > 0) {
+	// Never pass non-keyframe P-frames until a keyframe has anchored gopCache.
+	if !g.anchored {
+		return
+	}
+	if !g.overflow {
 		if len(g.frames) < gopMax {
 			g.frames = append(g.frames, pkt)
 		} else {
+			clear(g.frames)
 			g.frames = g.frames[:0]
 			g.overflow = true
 		}
-	}
-	// Never pass non-keyframe P-frames until a keyframe has anchored gopCache.
-	if len(g.frames) == 0 {
-		return
 	}
 	freshReplay := !g.overflow && !keyframe && len(g.frames) > 1 && time.Since(g.keyAt) <= gopMaxReplayAge
 	childs := recv.Node.Childs()

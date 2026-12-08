@@ -18,7 +18,7 @@ func apiStreams(w http.ResponseWriter, r *http.Request) {
 
 	// without source - return all streams list
 	if src == "" && r.Method != "POST" {
-		api.ResponseJSON(w, streams)
+		api.ResponseJSON(w, snapshotStreams())
 		return
 	}
 
@@ -43,7 +43,7 @@ func apiStreams(w http.ResponseWriter, r *http.Request) {
 
 			stream.RemoveConsumer(cons)
 		} else {
-			api.ResponsePrettyJSON(w, streams[src])
+			api.ResponsePrettyJSON(w, stream)
 		}
 
 	case "PUT":
@@ -98,7 +98,7 @@ func apiStreams(w http.ResponseWriter, r *http.Request) {
 		}
 
 	case "DELETE":
-		delete(streams, src)
+		Delete(src)
 
 		if err := app.PatchConfig([]string{"streams", src}, nil); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -111,16 +111,20 @@ func apiStreamsDOT(w http.ResponseWriter, r *http.Request) {
 
 	dot := make([]byte, 0, 1024)
 	dot = append(dot, "digraph {\n"...)
+	var selected []*Stream
 	if query.Has("src") {
 		for _, name := range query["src"] {
-			if stream := streams[name]; stream != nil {
-				dot = AppendDOT(dot, stream)
+			if stream := Get(name); stream != nil {
+				selected = append(selected, stream)
 			}
 		}
 	} else {
-		for _, stream := range streams {
-			dot = AppendDOT(dot, stream)
+		for _, stream := range snapshotStreams() {
+			selected = append(selected, stream)
 		}
+	}
+	for _, stream := range selected {
+		dot = AppendDOT(dot, stream)
 	}
 	dot = append(dot, '}')
 
