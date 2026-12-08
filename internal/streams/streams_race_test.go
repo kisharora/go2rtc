@@ -2,6 +2,7 @@ package streams
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -16,10 +17,17 @@ import (
 type raceTestProducer struct {
 	core.Connection
 	stopped atomic.Int32
+	onStop  func()
 }
 
 func (p *raceTestProducer) Start() error { return nil }
-func (p *raceTestProducer) Stop() error  { p.stopped.Add(1); return nil }
+func (p *raceTestProducer) Stop() error {
+	p.stopped.Add(1)
+	if p.onStop != nil {
+		p.onStop()
+	}
+	return nil
+}
 
 func TestStreamsConcurrentRegistryAndMarshaling(t *testing.T) {
 	HandleFunc("race", func(raw string) (core.Producer, error) {
@@ -202,5 +210,79 @@ func TestStreamRotateConnMovesReceiversWithoutStoppingConsumers(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("downstream consumer did not receive packets from rotated producer")
+	}
+}
+
+func TestReconnectSerializesWithStopAndDialNeverRunningConcurrentLeases(t *testing.T) {
+	var leaseHeld atomic.Bool
+	var overlap atomic.Bool
+	dialEntered := make(chan struct{})
+	releaseDial := make(chan struct{})
+	var dialCount atomic.Int32
+
+	HandleFunc("reconn", func(raw string) (core.Producer, error) {
+		n := dialCount.Add(1)
+		if !leaseHeld.CompareAndSwap(false, true) {
+			overlap.Store(true)
+			return nil, errors.New("camera busy")
+		}
+		if n == 2 {
+			close(dialEntered)
+			<-releaseDial
+		}
+		codec := &core.Codec{Name: core.CodecH264, PayloadType: 96, ClockRate: 90000}
+		media := &core.Media{Kind: core.KindVideo, Direction: core.DirectionRecvonly, Codecs: []*core.Codec{codec}}
+		return &raceTestProducer{
+			Connection: core.Connection{
+				ID:         uint32(n),
+				FormatName: "reconn",
+				URL:        raw,
+				Medias:     []*core.Media{media},
+			},
+			onStop: func() {
+				leaseHeld.Store(false)
+			},
+		}, nil
+	})
+	defer delete(handlers, "reconn")
+
+	s, err := New("reconn_cam", "reconn://cam")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer Delete("reconn_cam")
+
+	prod := s.producers[0]
+	if err := prod.Dial(); err != nil {
+		t.Fatal(err)
+	}
+	prod.mu.Lock()
+	prod.state = stateStart
+	prod.workerID = 1
+	prod.mu.Unlock()
+
+	go prod.reconnect(1, 0)
+	<-dialEntered
+
+	// While reconnect is stuck inside GetProducer, simulate stopLocked followed by concurrent Dial().
+	prod.stop()
+	dialErr := make(chan error, 1)
+	go func() {
+		dialErr <- prod.Dial()
+	}()
+
+	time.Sleep(50 * time.Millisecond)
+	close(releaseDial)
+
+	select {
+	case err := <-dialErr:
+		if err != nil {
+			t.Fatalf("Dial failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Dial timed out waiting for abandoned reconnect")
+	}
+	if overlap.Load() {
+		t.Fatal("concurrent native camera leases overlapped during reconnect -> stop -> Dial")
 	}
 }

@@ -240,14 +240,34 @@ func (p *Producer) worker(conn core.Producer, workerID int) {
 
 func (p *Producer) reconnect(workerID, retry int) {
 	p.mu.Lock()
-	if p.workerID != workerID {
-		url := p.url
-		p.mu.Unlock()
-		log.Trace().Msgf("[streams] stop reconnect url=%s", url)
-		return
+	for {
+		if p.workerID != workerID || p.state == stateNone {
+			url := p.url
+			p.mu.Unlock()
+			log.Trace().Msgf("[streams] stop reconnect url=%s", url)
+			return
+		}
+		if p.dialing != nil {
+			ch := p.dialing.done
+			p.mu.Unlock()
+			<-ch
+			p.mu.Lock()
+			continue
+		}
+		break
 	}
+	attempt := &dialAttempt{done: make(chan struct{})}
+	p.dialing = attempt
+	oldConn := p.conn
+	p.conn = nil
 	rawURL := p.url
 	p.mu.Unlock()
+
+	// Release the stale native camera session before redialing so single-tier
+	// brokers (e.g. Xiaomi CS2) cannot reject replacement dials with ErrCameraBusy.
+	if oldConn != nil {
+		_ = oldConn.Stop()
+	}
 
 	log.Debug().Msgf("[streams] retry=%d to url=%s", retry, rawURL)
 
@@ -256,7 +276,12 @@ func (p *Producer) reconnect(workerID, retry int) {
 		log.Debug().Msgf("[streams] producer=%s", err)
 
 		p.mu.Lock()
-		stopped := p.workerID != workerID
+		if p.dialing == attempt {
+			p.dialing = nil
+		}
+		stopped := p.workerID != workerID || p.state == stateNone
+		attempt.err = err
+		close(attempt.done)
 		p.mu.Unlock()
 		if stopped {
 			return
@@ -278,9 +303,17 @@ func (p *Producer) reconnect(workerID, retry int) {
 	}
 
 	p.mu.Lock()
-	if p.workerID != workerID {
+	if p.workerID != workerID || p.state == stateNone {
 		p.mu.Unlock()
+		// Release the native camera session before waking any Dial() caller waiting
+		// on attempt.done so its replacement dial never hits ErrCameraBusy.
 		_ = conn.Stop()
+		p.mu.Lock()
+		if p.dialing == attempt {
+			p.dialing = nil
+		}
+		close(attempt.done)
+		p.mu.Unlock()
 		return
 	}
 
@@ -315,14 +348,12 @@ func (p *Producer) reconnect(workerID, retry int) {
 		}
 	}
 
-	oldConn := p.conn
 	p.conn = conn
-	p.mu.Unlock()
-
-	if oldConn != nil {
-		// stop previous connection after moving tracks (fix ghost exec/ffmpeg)
-		_ = oldConn.Stop()
+	if p.dialing == attempt {
+		p.dialing = nil
 	}
+	close(attempt.done)
+	p.mu.Unlock()
 
 	go p.worker(conn, workerID)
 }
