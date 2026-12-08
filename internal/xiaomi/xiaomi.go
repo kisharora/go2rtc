@@ -224,6 +224,7 @@ func getMissURL(url *url.URL) (string, error) {
 	t0 := time.Now()
 	res, err := cloudUserRequest(url.User, "/v2/device/miss_get_vendor", params)
 	log.Info().Msgf("[xiaomi] vendor did=%s in %dms err=%v", query.Get("did"), time.Since(t0).Milliseconds(), err)
+
 	if err != nil {
 		if strings.Contains(err.Error(), "no available vendor support") {
 			return getLegacyURL(url)
@@ -258,7 +259,9 @@ func getMissURL(url *url.URL) (string, error) {
 	// Keep the source LAN address only for an explicitly bounded LAN probe.
 	// Cloud-assisted CS2 remains the fallback; it may negotiate a public direct
 	// path or a relay depending on the camera/network, rather than only relay.
-	if v.Vendor.ID == 4 && v.Vendor.Params.UID != "" {
+	// Opt-out with relay=lan to force the direct LAN handshake even when
+	// the cloud reports a relay p2p_id (e.g. CN models not registered on relay).
+	if v.Vendor.ID == 4 && v.Vendor.Params.UID != "" && query.Get("relay") != "lan" {
 		query.Set("p2p_id", v.Vendor.Params.UID)
 		if relay := query.Get("relay"); relay != "" {
 			// relay=A,B,C: dial A; the miss client falls back to B, then C.
