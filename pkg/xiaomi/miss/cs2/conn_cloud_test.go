@@ -265,3 +265,54 @@ func TestLegacyDirectPunchUsesActualResponderAfterPhaseC(t *testing.T) {
 		t.Fatalf("post-handshake actual peer write=%x/%v", b[:n], err)
 	}
 }
+
+func TestBuildP2PIDBlockSupportsCNAndRejectsOversizedWithoutEcho(t *testing.T) {
+	cn, err := buildP2PIDBlock("XMSYCNX-664931-PEPMU")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantCN := []byte{'X', 'M', 'S', 'Y', 'C', 'N', 'X', 0, 0x00, 0x0a, 0x25, 0x63, 'P', 'E', 'P', 'M', 'U', 0, 0, 0}
+	if !bytes.Equal(cn, wantCN) {
+		t.Fatalf("CN block = %x, want %x", cn, wantCN)
+	}
+	in6, err := buildP2PIDBlock("ABCDEF-123456-GHIJK")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if in6[6] != 0 || in6[7] != 0 || binary.BigEndian.Uint32(in6[8:12]) != 123456 {
+		t.Fatalf("6-char layout regression: %x", in6)
+	}
+	if _, err := buildP2PIDBlock("TOOLONG99-1-ABCDE"); err == nil || bytes.Contains([]byte(err.Error()), []byte("TOOLONG99")) {
+		t.Fatalf("expected error without echoing p2p prefix, got: %v", err)
+	}
+}
+
+func TestWorkerAnswersXiaovvReadyAndCamPunches(t *testing.T) {
+	c, peer := closeTestPair(t)
+	c.initialize()
+	go c.worker()
+
+	block := []byte("XMSYCNX\x00\x00\x0a\x25\x63PEPMU\x00\x00\x00")
+	rdy := append([]byte{magic, msgP2PRdyUDP, 0x00, 0x14}, block...)
+	if _, err := peer.WriteToUDP(rdy, c.Conn.LocalAddr().(*net.UDPAddr)); err != nil {
+		t.Fatal(err)
+	}
+	peer.SetReadDeadline(time.Now().Add(time.Second))
+	buf := make([]byte, 64)
+	n, _, err := peer.ReadFromUDP(buf)
+	if err != nil || n != 24 || buf[1] != msgPunchPkt || !bytes.Equal(buf[4:24], block) {
+		t.Fatalf("ready reply = %d bytes (%x), err=%v", n, buf[:n], err)
+	}
+
+	// Wait past the 100ms punch rate limit, then verify 0x41 camera punch gets 0x41 + empty 0x42.
+	time.Sleep(120 * time.Millisecond)
+	camPunch := append([]byte{magic, msgPunchPkt, 0x00, 0x14}, block...)
+	if _, err := peer.WriteToUDP(camPunch, c.Conn.LocalAddr().(*net.UDPAddr)); err != nil {
+		t.Fatal(err)
+	}
+	n, _, err = peer.ReadFromUDP(buf)
+	if err != nil || n != 24 || buf[1] != msgPunchPkt || !bytes.Equal(buf[4:24], block) {
+		t.Fatalf("cam punch reply = %d bytes (%x), err=%v", n, buf[:n], err)
+	}
+	expectControl(t, peer, msgP2PRdyUDP)
+}

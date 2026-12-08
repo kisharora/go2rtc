@@ -179,6 +179,7 @@ func cs2TransportOptions(query url.Values) (cs2.TransportOptions, error) {
 			return options, errors.New("miss: ack_ms must be 5, 10 or 20")
 		}
 		options.ACKInterval = time.Duration(ms) * time.Millisecond
+		options.ACKIntervalExplicit = true
 	}
 	if value := query.Get("gap_ms"); value != "" {
 		ms, err := strconv.Atoi(value)

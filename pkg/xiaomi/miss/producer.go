@@ -240,7 +240,7 @@ func probe(client *Client, audio bool, tag string, start time.Time) ([]*core.Med
 	// Without its keyframe the viewer waits for the camera's next one (3-6 s).
 	// Players that keep to the live edge (a low-latency player drains it fast) lose
 	// nothing; a keyframe older than 3 s is dropped all the same.
-	if time.Since(pendingSince) > 3*time.Second {
+	if time.Since(pendingSince) > 1500*time.Millisecond {
 		pending = nil
 	}
 	return medias, pending, nil
@@ -388,9 +388,17 @@ func (p *Producer) Start() (err error) {
 			if recv.Codec.Name == name {
 				switch name {
 				case core.CodecH264:
-					gop.write(recv, pkt2, h264.IsKeyframe(pkt2.Payload))
+					keyframe := h264.IsKeyframe(pkt2.Payload)
+					if keyframe {
+						refreshVideoCodecParams(recv.Codec, name, pkt2.Payload)
+					}
+					gop.write(recv, pkt2, keyframe)
 				case core.CodecH265:
-					gop.write(recv, pkt2, h265.IsKeyframe(pkt2.Payload))
+					keyframe := h265.IsKeyframe(pkt2.Payload)
+					if keyframe {
+						refreshVideoCodecParams(recv.Codec, name, pkt2.Payload)
+					}
+					gop.write(recv, pkt2, keyframe)
 				default:
 					recv.WriteRTP(pkt2)
 				}
@@ -408,17 +416,22 @@ func (p *Producer) Start() (err error) {
 // frames keep their times: the player plays them out fast to live.
 type gopCache struct {
 	frames   []*core.Packet
+	keyAt    time.Time
 	overflow bool
 	seen     map[*core.Node]bool
 }
 
 // gopMax holds 6 s of 25 fps with room; a longer interval replays nothing
 // rather than an incomplete run of frames.
-const gopMax = 400
+const (
+	gopMax          = 400
+	gopMaxReplayAge = 600 * time.Millisecond
+)
 
 func (g *gopCache) write(recv *core.Receiver, pkt *core.Packet, keyframe bool) {
 	if keyframe {
 		g.frames = g.frames[:0]
+		g.keyAt = time.Now()
 		g.overflow = false
 	}
 	if !g.overflow && (keyframe || len(g.frames) > 0) {
@@ -429,19 +442,35 @@ func (g *gopCache) write(recv *core.Receiver, pkt *core.Packet, keyframe bool) {
 			g.overflow = true
 		}
 	}
+	// Never pass non-keyframe P-frames until a keyframe has anchored gopCache.
+	if len(g.frames) == 0 {
+		return
+	}
+	freshReplay := !g.overflow && !keyframe && len(g.frames) > 1 && time.Since(g.keyAt) <= gopMaxReplayAge
 	childs := recv.Node.Childs()
 	seen := make(map[*core.Node]bool, len(childs))
 	for _, c := range childs {
-		// A new viewer, not starting on a keyframe anyway.
-		if !g.seen[c] && g.seen != nil && !keyframe && len(g.frames) > 1 {
+		if g.seen[c] {
+			seen[c] = true
+			continue
+		}
+		if keyframe {
+			seen[c] = true
+		} else if freshReplay {
 			for _, f := range g.frames[:len(g.frames)-1] {
 				c.Input(f)
 			}
+			seen[c] = true
 		}
-		seen[c] = true
 	}
 	g.seen = seen
-	recv.WriteRTP(pkt)
+	recv.Bytes += len(pkt.Payload)
+	recv.Packets++
+	for _, c := range childs {
+		if seen[c] {
+			c.Input(pkt)
+		}
+	}
 }
 
 func (p *Producer) Stop() error {
@@ -458,6 +487,26 @@ func (p *Producer) Stop() error {
 // TimeToRTP convert time in milliseconds to RTP time
 func TimeToRTP(timeMS, clockRate uint64) uint32 {
 	return uint32(timeMS * clockRate / 1000)
+}
+
+func refreshVideoCodecParams(codec *core.Codec, name string, avcc []byte) {
+	if codec == nil {
+		return
+	}
+	var updated *core.Codec
+	switch name {
+	case core.CodecH264:
+		if h264.NALUType(avcc) == h264.NALUTypeSPS {
+			updated = h264.AVCCToCodec(avcc)
+		}
+	case core.CodecH265:
+		if h265.NALUType(avcc) == h265.NALUTypeVPS {
+			updated = h265.AVCCToCodec(avcc)
+		}
+	}
+	if updated != nil && updated.FmtpLine != "" && updated.FmtpLine != codec.FmtpLine {
+		codec.FmtpLine = updated.FmtpLine
+	}
 }
 
 // SetQuality switches the running session's quality (hd, sd, auto). The

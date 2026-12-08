@@ -67,12 +67,18 @@ type Sender struct {
 	// Deprecated:
 	Handler HandlerFunc `json:"-"`
 
+	// IsKeyframe enables keyframe-aligned recovery if a stalled live consumer
+	// fills its send buffer: old buffered frames are drained and non-keyframes
+	// skipped until the next random-access keyframe.
+	IsKeyframe func(*Packet) bool `json:"-"`
+
 	Bytes   int `json:"bytes,omitempty"`
 	Packets int `json:"packets,omitempty"`
 	Drops   int `json:"drops,omitempty"`
 
-	buf  chan *Packet
-	done chan struct{}
+	buf          chan *Packet
+	done         chan struct{}
+	waitKeyframe bool
 }
 
 func NewSender(media *Media, codec *Codec) *Sender {
@@ -80,11 +86,9 @@ func NewSender(media *Media, codec *Codec) *Sender {
 
 	if GetKind(codec.Name) == KindVideo {
 		if codec.IsRTP() {
-			// in my tests 40Mbit/s 4K-video can generate up to 1500 items
-			// for the h264.RTPDepay => RTPPay queue
-			bufSize = 4096
+			bufSize = 256
 		} else {
-			bufSize = 64
+			bufSize = 96
 		}
 	} else {
 		bufSize = 128
@@ -98,13 +102,44 @@ func NewSender(media *Media, codec *Codec) *Sender {
 	}
 	s.Input = func(packet *Packet) {
 		s.mu.Lock()
-		// unblock write to nil chan - OK, write to closed chan - panic
+		if s.buf == nil {
+			s.mu.Unlock()
+			return
+		}
+		if s.waitKeyframe {
+			if s.IsKeyframe != nil && !s.IsKeyframe(packet) {
+				s.Drops++
+				s.mu.Unlock()
+				return
+			}
+			s.waitKeyframe = false
+		}
 		select {
 		case s.buf <- packet:
 			s.Bytes += len(packet.Payload)
 			s.Packets++
 		default:
-			s.Drops++
+			if s.IsKeyframe != nil {
+				for {
+					select {
+					case <-s.buf:
+						s.Drops++
+					default:
+						goto drained
+					}
+				}
+			drained:
+				if s.IsKeyframe(packet) {
+					s.buf <- packet
+					s.Bytes += len(packet.Payload)
+					s.Packets++
+				} else {
+					s.waitKeyframe = true
+					s.Drops++
+				}
+			} else {
+				s.Drops++
+			}
 		}
 		s.mu.Unlock()
 	}

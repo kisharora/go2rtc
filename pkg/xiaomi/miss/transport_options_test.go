@@ -14,11 +14,11 @@ func TestExplicitCameraACKProfile(t *testing.T) {
 		}
 	}
 	options, err := cs2TransportOptions(url.Values{})
-	if err != nil || options.ACKInterval != 0 {
+	if err != nil || options.ACKInterval != 0 || options.ACKIntervalExplicit {
 		t.Fatal("default changed")
 	}
 	options, err = cs2TransportOptions(url.Values{"ack_ms": {"5"}})
-	if err != nil || options.ACKInterval != 5*time.Millisecond {
+	if err != nil || options.ACKInterval != 5*time.Millisecond || !options.ACKIntervalExplicit {
 		t.Fatal("profile units")
 	}
 	for _, value := range []string{"-1", "0", "21", "5ms", "5000000000"} {

@@ -16,6 +16,10 @@ import (
 var FailedAuth = errors.New("failed authentication")
 
 func NewServer(conn net.Conn) *Conn {
+	if tc, ok := conn.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
+		_ = tc.SetWriteBuffer(98304)
+	}
 	return &Conn{
 		Connection: core.Connection{
 			ID:         core.NewID(),
@@ -192,25 +196,43 @@ func (c *Conn) Accept() error {
 				return err
 			}
 
-		case MethodRecord, MethodPlay:
+		case MethodRecord:
+			res := &tcp.Response{Request: req}
+			return c.WriteResponse(res)
+
+		case MethodPlay:
 			if c.mode == core.ModePassiveConsumer {
+				hasVideo := false
 				// stop unconfigured senders
 				for _, track := range c.Senders {
 					if track.Media.ID != MethodSetup {
 						track.Close()
+					} else if track.Codec != nil && track.Codec.IsVideo() {
+						hasVideo = true
 					}
 				}
+				c.waitVideoKeyframe.Store(hasVideo)
 			}
 
 			res := &tcp.Response{Request: req}
 			err = c.WriteResponse(res)
-			c.playOK = true
+			if err == nil && c.mode == core.ModePassiveConsumer {
+				c.stateMu.Lock()
+				c.state = StatePlay
+				c.playOK = true
+				c.stateMu.Unlock()
+				c.playReady.Store(true)
+				c.flushOnPlay()
+			}
 			return err
 
 		case MethodTeardown:
 			res := &tcp.Response{Request: req}
 			_ = c.WriteResponse(res)
+			c.closed.Store(true)
+			c.stateMu.Lock()
 			c.state = StateNone
+			c.stateMu.Unlock()
 			return c.conn.Close()
 
 		default:

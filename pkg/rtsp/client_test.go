@@ -10,10 +10,13 @@ import (
 )
 
 func TestTimeout(t *testing.T) {
+	prevTimeout := Timeout
+	t.Cleanup(func() { Timeout = prevTimeout })
 	Timeout = time.Millisecond
 
 	ln, err := net.Listen("tcp", "localhost:0")
 	require.Nil(t, err)
+	defer ln.Close()
 
 	client := NewClient("rtsp://" + ln.Addr().String() + "/stream")
 	client.Backchannel = true
@@ -26,21 +29,34 @@ func TestTimeout(t *testing.T) {
 }
 
 func TestMissedControl(t *testing.T) {
-	Timeout = time.Millisecond
+	prevTimeout := Timeout
+	t.Cleanup(func() { Timeout = prevTimeout })
+	Timeout = time.Second
 
 	ln, err := net.Listen("tcp", "localhost:0")
 	require.Nil(t, err)
 
+	serverDone := make(chan struct{})
+	unexpectedReq := make(chan string, 1)
 	go func() {
+		defer close(serverDone)
 		conn, err := ln.Accept()
-		require.Nil(t, err)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
 
 		b := make([]byte, 8192)
 		for {
 			n, err := conn.Read(b)
-			require.Nil(t, err)
+			if err != nil {
+				return
+			}
 
 			req := string(b[:n])
+			if len(req) < 4 {
+				return
+			}
 
 			switch req[:4] {
 			case "DESC":
@@ -73,14 +89,26 @@ Session: 1
 
 `))
 
+			case "TEAR":
+				return
+
 			default:
-				t.Fail()
+				select {
+				case unexpectedReq <- req[:4]:
+				default:
+				}
+				return
 			}
 		}
 	}()
 
 	client := NewClient("rtsp://" + ln.Addr().String() + "/stream")
 	client.Backchannel = true
+	t.Cleanup(func() {
+		_ = client.Close()
+		_ = ln.Close()
+		<-serverDone
+	})
 
 	err = client.Dial()
 	require.Nil(t, err)
@@ -92,4 +120,13 @@ Session: 1
 	ch, err := client.SetupMedia(client.Medias[2])
 	require.Nil(t, err)
 	require.Equal(t, ch, byte(4))
+
+	_ = client.Close()
+	_ = ln.Close()
+	<-serverDone
+	select {
+	case reqMethod := <-unexpectedReq:
+		t.Fatalf("unexpected RTSP request %q", reqMethod)
+	default:
+	}
 }

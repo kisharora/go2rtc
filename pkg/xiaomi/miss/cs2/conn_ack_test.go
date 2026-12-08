@@ -107,3 +107,35 @@ func TestCommandAckRequiresMatchingChannelAndSequence(t *testing.T) {
 		t.Fatal("completed command retained ACK callback")
 	}
 }
+
+func TestExplicitACKIntervalAppliesOnLANPeer(t *testing.T) {
+	c, peer := closeTestPair(t)
+	c.options = TransportOptions{ACKInterval: 5 * time.Millisecond, ACKIntervalExplicit: true}
+	c.initialize()
+	if c.useImmediateLANACK() {
+		t.Fatal("explicit ACK interval was overridden for LAN peer")
+	}
+	if stats := c.TransportStats(); stats.ACKIntervalMS != 5 {
+		t.Fatalf("ack_interval_ms = %d, want 5", stats.ACKIntervalMS)
+	}
+	go c.worker()
+	b := make([]byte, 44)
+	b[0], b[1], b[4], b[5] = magic, msgDrw, magicDrw, 2
+	binary.BigEndian.PutUint16(b[2:4], 40)
+	binary.BigEndian.PutUint32(b[8:12], 32)
+	if _, err := peer.WriteToUDP(b, c.Conn.LocalAddr().(*net.UDPAddr)); err != nil {
+		t.Fatal(err)
+	}
+	peer.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+	buf := make([]byte, 128)
+	n, _, err := peer.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(buf[:n], []byte{magic, msgDrwAck, 0, 6, magicDrw, 2, 0, 1, 0, 0}) {
+		t.Fatalf("batched LAN ACK = %x", buf[:n])
+	}
+	if stats := c.TransportStats(); stats.ACKDatagrams != 1 || stats.ACKEntries != 1 {
+		t.Fatalf("stats datagrams=%d entries=%d", stats.ACKDatagrams, stats.ACKEntries)
+	}
+}

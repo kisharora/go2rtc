@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/AlexxIT/go2rtc/pkg/core"
@@ -39,7 +40,11 @@ type Conn struct {
 	conn      net.Conn
 	keepalive int
 	mode      core.Mode
-	playOK    bool
+	playOK            bool
+	playReady         atomic.Bool
+	waitVideoKeyframe atomic.Bool
+	videoReady        atomic.Bool
+	closed            atomic.Bool
 	playErr   error
 	reader    *bufio.Reader
 	sequence  int
@@ -48,6 +53,10 @@ type Conn struct {
 
 	state   State
 	stateMu sync.Mutex
+	writeMu sync.Mutex
+
+	playMu      sync.Mutex
+	playFlushers []func()
 
 	udpConn []*net.UDPConn
 	udpAddr []*net.UDPAddr

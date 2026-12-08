@@ -20,8 +20,9 @@ import (
 // the measured defaults (5ms ACKs for WAN/relay, 12s gap budget). GapTimeout bounds how long live media waits for a missing UDP
 // sequence; expiry closes the session so reconnect starts at a frame boundary.
 type TransportOptions struct {
-	ACKInterval time.Duration
-	GapTimeout  time.Duration
+	ACKInterval         time.Duration
+	ACKIntervalExplicit bool
+	GapTimeout          time.Duration
 	// RelayOnly is an explicit per-camera diagnostic profile. Auto remains the default.
 	RelayOnly bool
 	// CloudSourceIP binds only cloud UDP media to a local IPv4 path.
@@ -1302,7 +1303,7 @@ func handshakeUntil(host, transport string, deadline time.Time) (net.Conn, error
 	}
 
 	req := []byte{magic, msgLanSearch, 0, 0}
-	res, err := conn.(*udpConn).WriteUntil(req, func(res []byte) bool {
+	res, err := conn.(*udpConn).WriteUntilInterval(req, 150*time.Millisecond, func(res []byte) bool {
 		return res[1] == msgPunchPkt
 	})
 	if err != nil {
@@ -1319,7 +1320,7 @@ func handshakeUntil(host, transport string, deadline time.Time) (net.Conn, error
 		msgTCP = msgP2PRdyTCP
 	}
 
-	res, err = conn.(*udpConn).WriteUntil(res, func(res []byte) bool {
+	res, err = conn.(*udpConn).WriteUntilInterval(res, 150*time.Millisecond, func(res []byte) bool {
 		return res[1] == msgUDP || res[1] == msgTCP
 	})
 	if err != nil {
@@ -1455,11 +1456,12 @@ func (c *Conn) worker() {
 
 				if pushed >= 0 {
 					channel.recordACK()
-					// LAN peers see RTT <1ms where a 5ms batch wait causes massive RTO
-					// retransmits; acknowledge CH2 immediately on LAN, batch otherwise.
+					// Only use unbatched immediate ACKs on LAN when no explicit ack_ms
+					// batching interval is configured (high-RTT Wi-Fi LAN peers suffer
+					// airtime collisions and duplicate floods under 150pps single ACKs).
 					if ch == 2 {
 						var ackErr error
-						if c.isLANPeer() {
+						if c.useImmediateLANACK() {
 							ack := []byte{magic, msgDrwAck, 0, 6, magicDrw, ch, 0, 1, seqHI, seqLO}
 							_, ackErr = c.write(context.Background(), ack)
 							mediaAcks.RecordImmediate()
@@ -1630,7 +1632,7 @@ func (c *Conn) answerCamPunch(frame []byte) {
 		return
 	}
 	punch := make([]byte, 0, 24)
-	punch = append(punch, magic, msgPunchPkt, 0x00, byte(len(block)>>8), byte(len(block)))
+	punch = append(punch, magic, msgPunchPkt, byte(len(block)>>8), byte(len(block)))
 	punch = append(punch, block...)
 	_, _ = c.write(context.Background(), punch)
 	_, _ = c.write(context.Background(), []byte{magic, msgP2PRdyUDP, 0x00, 0x00})
@@ -1692,9 +1694,9 @@ func (c *Conn) WriteCommand(cmd uint32, data []byte) error {
 	ack := &commandAck{seq: seq, done: make(chan struct{})}
 	c.cmdAck.Store(ack)
 	defer c.cmdAck.CompareAndSwap(ack, nil)
-	timeout := time.NewTicker(time.Second)
+	timeout := time.NewTicker(400 * time.Millisecond)
 	defer timeout.Stop()
-	for attempt := 0; attempt < 5; attempt++ {
+	for attempt := 0; attempt < 12; attempt++ {
 		if _, err := c.write(context.Background(), req); err != nil {
 			return err
 		}
@@ -1911,6 +1913,13 @@ func (c *udpConn) RemoteAddr() net.Addr {
 }
 
 func (c *udpConn) WriteUntil(req []byte, ok func(res []byte) bool) ([]byte, error) {
+	return c.WriteUntilInterval(req, time.Second, ok)
+}
+
+func (c *udpConn) WriteUntilInterval(req []byte, retryInterval time.Duration, ok func(res []byte) bool) ([]byte, error) {
+	if retryInterval <= 0 {
+		retryInterval = time.Second
+	}
 	done := make(chan struct{})
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -1927,7 +1936,7 @@ func (c *udpConn) WriteUntil(req []byte, ok func(res []byte) bool) ([]byte, erro
 				if _, err := c.UDPConn.WriteToUDP(req, target); err != nil {
 					return
 				}
-				timer.Reset(time.Second)
+				timer.Reset(retryInterval)
 			}
 		}
 	}()
@@ -2279,6 +2288,10 @@ type TransportStats struct {
 	Channels           [4]*ChannelStats `json:"channels"`
 }
 
+func (c *Conn) useImmediateLANACK() bool {
+	return c.isLANPeer() && !c.options.ACKIntervalExplicit
+}
+
 func (c *Conn) isLANPeer() bool {
 	u, ok := c.Conn.(*udpConn)
 	if !ok {
@@ -2306,7 +2319,7 @@ func ageMS(now, at time.Time) int64 {
 func (c *Conn) TransportStats() TransportStats {
 	c.initialize()
 	ackMS := c.options.ACKInterval.Milliseconds()
-	if c.isLANPeer() {
+	if c.useImmediateLANACK() {
 		ackMS = 0
 	}
 	s := TransportStats{Peer: c.Conn.RemoteAddr().String(), Route: "unknown", ACKIntervalMS: ackMS}
